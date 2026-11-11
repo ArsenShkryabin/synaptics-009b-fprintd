@@ -264,11 +264,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("STATUS:READY");
             std::io::stdout().flush()?;
 
-            let mut stage = 0;
+            let mut accepted_views = 0;
+            const TARGET_VIEWS: usize = 10;
             let mut ready_for_touch = false;
             let mut finger_down = false;
 
-            for _ in 0..600 {
+            for _ in 0..1200 {
                 if STOP_REQUESTED.load(Ordering::SeqCst) {
                     eprintln!("enroll: stop requested via signal");
                     break;
@@ -305,7 +306,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             if var >= 1800.0 && !finger_down {
                                 finger_down = true;
-                                stage += 1;
 
                                 let cond = synaptics_prometheus::reconstruct::condition_onchip(px, None, img.width, img.height);
                                 let cond_img = ConditionedImage {
@@ -314,12 +314,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     height: img.height as u16,
                                     stride: img.width as u16,
                                 };
-                                let prog = enroll.add_sample(cond_img)?;
-                                println!("PROGRESS:enroll-stage-passed:{}", prog.percent);
-                                std::io::stdout().flush()?;
+                                match enroll.add_sample(cond_img) {
+                                    Ok(prog) => {
+                                        if prog.accepted {
+                                            accepted_views = prog.views;
+                                            let pct = ((accepted_views * 100) / TARGET_VIEWS).min(100);
+                                            println!("PROGRESS:enroll-stage-passed:{pct}");
+                                            std::io::stdout().flush()?;
+                                        } else if prog.redundant {
+                                            println!("PROGRESS:enroll-duplicate:0");
+                                            std::io::stdout().flush()?;
+                                        } else {
+                                            println!("PROGRESS:enroll-retry-scan:0");
+                                            std::io::stdout().flush()?;
+                                        }
 
-                                if stage >= 10 || enroll.is_complete() {
-                                    break;
+                                        if accepted_views >= TARGET_VIEWS || enroll.is_complete() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("enroll sample error: {e}");
+                                        println!("PROGRESS:enroll-retry-scan:0");
+                                        std::io::stdout().flush()?;
+                                    }
                                 }
                             } else if var <= 1450.0 && finger_down {
                                 finger_down = false;
@@ -335,7 +353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let _ = capture.finish();
 
-            if stage >= 6 || enroll.is_complete() {
+            if accepted_views >= 8 || enroll.is_complete() {
                 let blob = enroll.finalize()?;
                 store.store(uid, subtype, &blob)?;
                 println!("DONE:enroll-completed");
