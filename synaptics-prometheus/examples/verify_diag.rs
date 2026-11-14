@@ -75,9 +75,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let cond = condition_onchip(&variant, None, w, h);
                         let ci = ConditionedImage { pixels: &cond.pixels, width: w as u16, height: h as u16, stride: w as u16 };
                         if let Ok(probe) = synaptics_prometheus_qm::extractor::extract_template(ci) {
-                            if let Some((vi, r)) = enrolled.identify(&probe, MatchLevel::Level1) {
-                                if r.score > best.0 {
-                                    best = (r.score, format!("{name} view{vi} anch={} matched={}", r.anchor_count, r.decision), probe.minutiae.len(), vi);
+                            for (vi, view) in enrolled.views.iter().enumerate() {
+                                let d = synaptics_prometheus_qm::matcher::diagnose(
+                                    &probe,
+                                    view,
+                                    MatchLevel::Level1,
+                                    w as i32,
+                                    h as i32,
+                                );
+                                if d.score > 300 {
+                                    println!(
+                                        "  {name} view{vi}: score={:4} anchors={:2} cons={} matched={}",
+                                        d.score, d.anchor_count, d.consensus.found, d.decision
+                                    );
+                                }
+                                if d.score > best.0 {
+                                    best = (
+                                        d.score,
+                                        format!(
+                                            "{name} view{vi} anch={} matched={}",
+                                            d.anchor_count, d.decision
+                                        ),
+                                        probe.minutiae.len(),
+                                        vi,
+                                    );
                                 }
                             }
                         }
