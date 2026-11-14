@@ -1,15 +1,17 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-use synaptics_biometric::{ConditionedImage, HostBiometricBackend, MatchLevel};
+use std::time::{Duration, Instant};
+use synaptics_biometric::{ConditionedImage, HostBiometricBackend};
 use synaptics_prometheus::capture::{CaptureOpts, CaptureOutcome, CaptureSession};
 use synaptics_prometheus::capture_prog::capture_spec::CaptureMode;
 use synaptics_prometheus::capture_prog::ArmOverrides;
 use synaptics_prometheus::reconstruct::reconstruct_sync_frame;
 use synaptics_prometheus::session::{BootstrapOptions, DeviceContext, Session};
 use synaptics_prometheus::template_store::TemplateStore;
-use synaptics_prometheus_qm::QmBackend;
+use synaptics_prometheus_qm::matcher::MatchDiagnostics;
+use synaptics_prometheus_qm::types::MatchLevel as QmMatchLevel;
+use synaptics_prometheus_qm::{EnrolledTemplate, QmBackend, Template};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -19,6 +21,25 @@ extern "C" fn sig_handler(_: libc::c_int) {
 
 const TEMPLATE_DIR: &str = "/var/lib/fprint/synaptics";
 const CERTSTORE_PATH: &str = "/etc/synaptics/certstore.bin";
+
+/// A probe with fewer minutiae than this is too sparse to identify a finger reliably.
+/// The 2026-11-13 false accept carried 61 anchors (so at least 61 probe minutiae); junk
+/// frames we have captured sit below 60, so this gate only removes noise, not security.
+const MIN_VERIFY_PROBE_MINUTIAE: usize = 60;
+
+/// Gallery views below this many minutiae cannot support a trustworthy template and are
+/// skipped at verify time. The live 10-view template had views with 26/40/63 minutiae.
+const MIN_VERIFY_VIEW_MINUTIAE: usize = 80;
+
+/// How many independent strict matches (score > threshold AND geometric consensus) must be
+/// observed before a finger is accepted.
+const VERIFY_STRICT_MATCHES_REQUIRED: usize = 2;
+
+/// Maximum age of the first strict match when waiting for the confirming capture.
+const VERIFY_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
+
+/// Minimum number of strong views a freshly enrolled template must retain.
+const MIN_ENROLL_VIEWS: usize = 4;
 
 fn subtype_to_name(subtype: u8) -> &'static str {
     match subtype {
@@ -51,6 +72,47 @@ fn name_to_subtype(name: &str) -> Option<u8> {
         "any" => Some(0),
         _ => None,
     }
+}
+
+/// Parse an enrolled blob and keep only views dense enough to identify a finger reliably.
+/// Weak views are the easiest way to get a high score from a wrong finger, so they are
+/// excluded from verification instead of being trusted on a single lucky alignment.
+fn strong_enrolled_views(blob: &[u8]) -> Result<Vec<Template>, String> {
+    let enrolled = EnrolledTemplate::from_blob(blob)
+        .map_err(|e| format!("invalid enrolled template: {e:?}"))?;
+    let mut views = enrolled.views;
+    views.retain(|v| v.minutiae.len() >= MIN_VERIFY_VIEW_MINUTIAE);
+    Ok(views)
+}
+
+/// Persist-time hygiene: strip weak views from a finalized enrollment. Refuses to store a
+/// template with too few strong views, so the next enrollment cannot recreate the current
+/// 26/40/63-minutiae junk views.
+fn filter_enrollment_blob(blob: &[u8]) -> Result<Vec<u8>, String> {
+    let enrolled = EnrolledTemplate::from_blob(blob)
+        .map_err(|e| format!("invalid enrolled template: {e:?}"))?;
+    let total = enrolled.views.len();
+    let views: Vec<Template> = enrolled
+        .views
+        .into_iter()
+        .filter(|v| v.minutiae.len() >= MIN_VERIFY_VIEW_MINUTIAE)
+        .collect();
+    eprintln!(
+        "enroll: kept {}/{} views with >= {} minutiae",
+        views.len(),
+        total,
+        MIN_VERIFY_VIEW_MINUTIAE
+    );
+    if views.len() < MIN_ENROLL_VIEWS {
+        return Err(format!(
+            "only {} strong views (need {})",
+            views.len(),
+            MIN_ENROLL_VIEWS
+        ));
+    }
+    EnrolledTemplate { views }
+        .to_blob()
+        .map_err(|e| format!("serialize template: {e:?}"))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -355,6 +417,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if accepted_views >= 8 || enroll.is_complete() {
                 let blob = enroll.finalize()?;
+                let blob = match filter_enrollment_blob(&blob) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("enroll: rejecting weak template: {e}");
+                        println!("DONE:enroll-failed");
+                        std::io::stdout().flush()?;
+                        std::process::exit(1);
+                    }
+                };
                 store.store(uid, subtype, &blob)?;
                 println!("DONE:enroll-completed");
                 std::io::stdout().flush()?;
@@ -379,10 +450,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 vec![requested_subtype]
             };
 
-            let mut templates: Vec<(u8, Vec<u8>)> = Vec::new();
+            let mut templates: Vec<(u8, Vec<Template>)> = Vec::new();
             for st in enrolled_subtypes {
                 if let Ok(Some(blob)) = store.load_blob(uid, st) {
-                    templates.push((st, blob));
+                    match strong_enrolled_views(&blob) {
+                        Ok(views) if !views.is_empty() => templates.push((st, views)),
+                        Ok(_) => eprintln!(
+                            "VERIFY: finger {st} has no views with >= {MIN_VERIFY_VIEW_MINUTIAE} minutiae; skipped"
+                        ),
+                        Err(e) => eprintln!("VERIFY: finger {st} template invalid: {e}"),
+                    }
                 }
             }
 
@@ -417,8 +494,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdout().flush()?;
 
             let mut matched_finger = None;
+            // First strict match (score > threshold AND geometric consensus). A second,
+            // independent strict capture within the window is required before accepting.
+            let mut pending: Option<(u8, Instant)> = None;
+            // Manual diagnostics: `SYNA_VERIFY_ITERS` lengthens the capture window and
+            // `SYNA_VERIFY_DEBUG` logs every frame's contrast (including sub-threshold frames).
+            let max_iters: usize = std::env::var("SYNA_VERIFY_ITERS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300);
+            let debug_frames = std::env::var_os("SYNA_VERIFY_DEBUG").is_some();
 
-            for _ in 0..300 {
+            for _ in 0..max_iters {
                 if STOP_REQUESTED.load(Ordering::SeqCst) {
                     eprintln!("verify: stop requested via signal");
                     break;
@@ -448,6 +535,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let diff = max as i32 - min as i32;
 
+                            if diff <= 175 && debug_frames {
+                                eprintln!("FRAME: diff={diff} (below threshold)");
+                            }
                             if diff > 175 {
                                 let cond = synaptics_prometheus::reconstruct::condition_onchip(&img.pixels, None, img.width, img.height);
                                 let cond_img = ConditionedImage {
@@ -457,39 +547,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     stride: img.width as u16,
                                 };
                                 match backend.extract_template(cond_img) {
-                                    Ok(probe) => {
-                                        for (st, blob) in &templates {
-                                            match backend.verify(&probe, blob, MatchLevel::Level1) {
-                                                Ok(res) => {
-                                                    // `strict` is the DLL-faithful decision
-                                                    // (geometric consensus AND score above the
-                                                    // level threshold). The keep-going decision
-                                                    // below stays unchanged until a real finger
-                                                    // confirms that strict still accepts.
-                                                    let strict =
-                                                        res.consensus_ok && res.score > res.threshold;
+                                    Ok(probe_blob) => match Template::from_blob(&probe_blob) {
+                                        Ok(probe) => {
+                                            let probe_min = probe.minutiae.len();
+                                            if probe_min < MIN_VERIFY_PROBE_MINUTIAE {
+                                                eprintln!(
+                                                    "VERIFY: skip sparse probe ({probe_min} < {MIN_VERIFY_PROBE_MINUTIAE} minutiae)"
+                                                );
+                                            } else {
+                                                for (st, views) in &templates {
+                                                    let mut best: Option<(usize, MatchDiagnostics)> = None;
+                                                    for (vi, view) in views.iter().enumerate() {
+                                                        let d = synaptics_prometheus_qm::matcher::diagnose(
+                                                            &probe,
+                                                            view,
+                                                            QmMatchLevel::Level1,
+                                                            img.width as i32,
+                                                            img.height as i32,
+                                                        );
+                                                        if best.as_ref().is_none_or(|(_, b)| d.score > b.score) {
+                                                            best = Some((vi, d));
+                                                        }
+                                                    }
+                                                    let Some((vi, d)) = best else { continue };
+                                                    // DLL-faithful strict gate: geometric consensus
+                                                    // AND score above the level threshold. A loose
+                                                    // score-only decision caused the 2026-11-13
+                                                    // false accept (score 2469, consensus=false).
+                                                    let strict = d.consensus.found && d.score > d.threshold;
                                                     eprintln!(
-                                                        "VERIFY: diff={diff} anchors={} score={}/{} \
-                                                         consensus={} strict={} matched={}",
-                                                        res.anchor_count,
-                                                        res.score,
-                                                        res.threshold,
-                                                        res.consensus_ok,
-                                                        strict,
-                                                        res.matched
+                                                        "VERIFY: diff={diff} probe_min={probe_min} view={vi} \
+                                                         anchors={} score={}/{} consensus={} strict={}",
+                                                        d.anchor_count,
+                                                        d.score,
+                                                        d.threshold,
+                                                        d.consensus.found,
+                                                        strict
                                                     );
-                                                    if res.matched {
-                                                        matched_finger = Some(*st);
+                                                    if strict {
+                                                        let confirmed = pending.is_some_and(|(pst, at)| {
+                                                            pst == *st
+                                                                && at.elapsed() <= VERIFY_CONFIRM_WINDOW
+                                                        });
+                                                        if confirmed {
+                                                            eprintln!(
+                                                                "VERIFY: strict match confirmed for {} ({VERIFY_STRICT_MATCHES_REQUIRED}/{VERIFY_STRICT_MATCHES_REQUIRED})",
+                                                                subtype_to_name(*st)
+                                                            );
+                                                            matched_finger = Some(*st);
+                                                        } else {
+                                                            pending = Some((*st, Instant::now()));
+                                                            eprintln!(
+                                                                "VERIFY: strict match 1/{VERIFY_STRICT_MATCHES_REQUIRED} for {}; touch again to confirm",
+                                                                subtype_to_name(*st)
+                                                            );
+                                                        }
                                                         break;
                                                     }
                                                 }
-                                                Err(e) => eprintln!("VERIFY_ERROR: {e:?}"),
+                                                if matched_finger.is_some() {
+                                                    break;
+                                                }
                                             }
                                         }
-                                        if matched_finger.is_some() {
-                                            break;
-                                        }
-                                    }
+                                        Err(e) => eprintln!("PROBE_PARSE_ERROR: {e:?}"),
+                                    },
                                     Err(e) => eprintln!("EXTRACT_ERROR: {e:?}"),
                                 }
                             }

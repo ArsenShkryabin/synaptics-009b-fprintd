@@ -137,3 +137,74 @@ fprintd-list dhh
 
 The pairing material and template do not need to be restored for this
 rollback; their permissions may stay `600`/`700`.
+
+## 7. 2026-11-14 — lock-screen false accept fixed
+
+### Incident
+
+On 2026-11-13 at 15:24:07 another person's finger unlocked the laptop. The
+third attempt of that PAM session accepted on score alone:
+
+```text
+VERIFY: diff=243 anchors=61 score=2469/1200 consensus=false strict=false matched=true
+```
+
+The live 10-view template also contained weak views with 26, 40, 63 and 80
+minutiae (self-scores 897, 1035, 1408 and 1664).
+
+### Root cause
+
+`syna-tool verify` accepted `MatchOutcome.matched`, i.e. the QM matcher's
+`decision = score > threshold`. The geometric-consensus result
+(`consensus.found`, the DLL's `strong_flag`) was computed and logged as
+`strict`, but was **not** part of the acceptance decision.
+
+A wrong finger can produce locally similar minutiae and a high MLP score while
+the correspondences do not agree on one global alignment. Every wrong-finger
+frame captured on 2026-11-14 had `consensus=false` — including scores **1909,
+1724, 1685, 2298, 2242, 1969, 1930 and 1876**. Under the old score-only rule
+the 1909, 1724 and 1685 frames would have unlocked the machine.
+
+This was a deliberate speed tradeoff from the 2026-11-06 hardening: `strict`
+was false on genuine matches before the anchor-ranking fixes in section 3, so
+verification kept the score-only path. The anchor fixes made consensus
+reliable, but the decision site was never tightened.
+
+### Fix (`syna-tool verify`)
+
+- **Strict gate is mandatory:** `consensus.found && score > threshold`.
+- **Two strict captures** within 15 seconds are required before reporting
+  `MATCH`; one lucky frame is not enough.
+- Probes with **< 60 minutiae** are ignored.
+- Gallery views with **< 80 minutiae** are ignored at verify time.
+- Enrollment drops views with **< 80 minutiae** and refuses to store a
+  template with fewer than 4 strong views.
+- The live template's weak views (26/40/63/80) were removed; 6 strong views
+  remain.
+
+### Live verification (same sensor, same finger)
+
+| Scenario | Result |
+|---|---|
+| User's left index, two touches | `2734/1200 consensus=true`, then `2509/1200 consensus=true` → `MATCH` |
+| `fprintd-verify -f left-index-finger` | `verify-match (done)` |
+| Lock screen (PAM) after two touches | unlocked |
+| Other person's finger, 5 touches | best `1909/1200`, all `consensus=false` → `NO_MATCH` |
+| Old score-only rule on those frames | would have accepted 1909, 1724, 1685 |
+
+### Installed live state
+
+| Item | Value |
+|---|---|
+| `/usr/local/bin/syna-tool` | `f38c939423b47079ba9f7ec3b8ce482d365abacd3134c29096d40b21505370b7` |
+| `/var/lib/fprint/synaptics/1000/07.tmpl` | 6 views, 8148 bytes (filtered) |
+| `/etc/pam.d/omarchy-lock-fingerprint` | restored after the impostor test |
+| Pre-fix binary | `/root/syna-known-good-2026-11-06/bin/syna-tool.pre-hardening-2026-11-14` |
+| Pre-fix template | `/root/syna-known-good-2026-11-06/07.tmpl.pre-hardening-2026-11-14` |
+
+### UX note
+
+Unlocking now requires **two touches** (or one longer touch that produces two
+strict frames). Everything else is unchanged: the first strict frame is
+usually produced within 1–2 seconds, password fallback still works, and the
+reader stays idle otherwise.
