@@ -683,6 +683,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
                         };
+                    let mut sleep_idle = true;
                     match outcome {
                     CaptureOutcome::Stream(raw) => {
                         if let Some(img) = reconstruct_sync_frame(&raw.bytes, layout, params) {
@@ -707,6 +708,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("FRAME: diff={diff} (below threshold)");
                             }
                             if diff > 175 {
+                                sleep_idle = false;
                                 let cond = synaptics_prometheus::reconstruct::condition_onchip(
                                     &img.pixels,
                                     None,
@@ -822,7 +824,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _ => {}
                 }
-                std::thread::sleep(Duration::from_millis(80));
+                if sleep_idle {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
                 }
 
                 let _ = capture.finish();
