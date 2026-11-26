@@ -3,21 +3,19 @@
 //! Pipeline: per-minutia local neighborhoods → descriptor pairing → Q16 similarity fit →
 //! geometric consensus → 17×2 feature vector → z-norm MLP → 0..3000 score.
 
-use crate::consensus::{geometric_consensus_pick_gated, Consensus, VoteGate};
-use crate::descriptor::{angle_diff_mod180, hamming, NeighborCandidate};
-use crate::geometry_features::{neighbor_compare_with_grid, CompareRecord, NeighborMin};
-use crate::neighbor::{build_neighbor_candidates, MinutiaNeighbors};
+use crate::consensus::{Consensus, VoteGate, geometric_consensus_pick_gated};
+use crate::descriptor::{NeighborCandidate, angle_diff_mod180, hamming};
+use crate::geometry_features::{CompareRecord, NeighborMin, neighbor_compare_with_grid};
+use crate::neighbor::{MinutiaNeighbors, build_neighbor_candidates};
 use crate::scorer::score_feature_vector;
-use crate::similarity::{minutia_pair_matcher, SimilarityQ16};
+use crate::similarity::{SimilarityQ16, minutia_pair_matcher};
 use crate::template::{Minutia, Template};
-use crate::template_cache::{
-    prepare_probe_neighbor_mins, prepare_probe_neighbors, PreparedView,
-};
+use crate::template_cache::{PreparedProbe, PreparedView};
 use crate::types::{
     DISTANCE_RANGE_COUNT_MIN, DISTANCE_RANGE_DIST_MAX, FEATURE_SENTINEL, FEATURE_WORKREC_OFFSETS,
-    MIN_MATCHED_NEIGHBORS, MIN_PROBE_MINUTIAE, MINUTIA_STRONG_SCORE, MatchLevel, NEIGHBOR_REJECT_DIST,
-    SCORE_ANCHOR_MINUTIAE, SCORE_FEATURE_VECTOR_LEN, SCORE_FEATURES_PER_MINUTIA, SynaQmXformRecord,
-    XFORM_FIXED_ONE,
+    MIN_MATCHED_NEIGHBORS, MIN_PROBE_MINUTIAE, MINUTIA_STRONG_SCORE, MatchLevel,
+    NEIGHBOR_REJECT_DIST, SCORE_ANCHOR_MINUTIAE, SCORE_FEATURE_VECTOR_LEN,
+    SCORE_FEATURES_PER_MINUTIA, SynaQmXformRecord, XFORM_FIXED_ONE,
 };
 use crate::work_record::WorkRecord;
 
@@ -40,6 +38,10 @@ pub struct AnchorDiagnostic {
     pub transform: SimilarityQ16,
     pub is_anchor: bool,
     pub strong: bool,
+    /// `descriptor_match_loop` match count for this anchor (workRec `+0x88`), if any.
+    pub compare_match_count: Option<i32>,
+    /// `descriptor_match_loop` Hamming mean for this anchor (workRec `+0x68`), if any.
+    pub compare_hamming_mean: Option<i32>,
     pub top_candidates: Vec<NeighborCandidate>,
 }
 
@@ -50,6 +52,9 @@ pub struct MatchDiagnostics {
     pub threshold: u32,
     pub decision: bool,
     pub consensus: Consensus,
+    /// Whether the DLL's `find_valid_match` precondition passed (any anchor with
+    /// `match_count > 30 && hamming_mean < 50`). When false, `consensus` is left empty.
+    pub valid_match: bool,
     pub anchor_count: usize,
     /// Top two scoring anchor probe indices (by match_count, then avg_hamming).
     pub top_anchor_probe_indices: [Option<usize>; 2],
@@ -206,7 +211,11 @@ fn minutia_neighbor_match_prepared(
     }
 }
 
-fn build_work_record(stats: &AnchorStats, cands: &[NeighborCandidate], rejected: bool) -> WorkRecord {
+fn build_work_record(
+    stats: &AnchorStats,
+    cands: &[NeighborCandidate],
+    rejected: bool,
+) -> WorkRecord {
     let mut wr = WorkRecord::new();
     wr.apply_neighbor_match(
         &stats.xf,
@@ -270,6 +279,7 @@ fn empty_diagnostics(threshold: u32) -> MatchDiagnostics {
             occupied: 0,
             peak: 0,
         },
+        valid_match: false,
         anchor_count: 0,
         top_anchor_probe_indices: [None, None],
         anchors: Vec::new(),
@@ -285,8 +295,15 @@ pub fn score(probe: &Template, gallery: &Template, level: MatchLevel) -> MatchRe
 
 /// Same-view redundancy scorer for enrollment — ValidFlag-gated consensus (see module history).
 pub fn score_redundancy(probe: &Template, gallery: &Template, level: MatchLevel) -> MatchResult {
-    diagnose_gated(probe, gallery, level, DEFAULT_IMAGE_W, DEFAULT_IMAGE_H, VoteGate::ValidFlag)
-        .as_result()
+    diagnose_gated(
+        probe,
+        gallery,
+        level,
+        DEFAULT_IMAGE_W,
+        DEFAULT_IMAGE_H,
+        VoteGate::ValidFlag,
+    )
+    .as_result()
 }
 
 /// [`score`] with explicit conditioned-image dimensions for the consensus vote grid.
@@ -322,6 +339,26 @@ pub fn diagnose_prepared(
     diagnose_prepared_gated(probe, gallery, level, w, h, VoteGate::ValidFlag)
 }
 
+/// [`diagnose_prepared`] with the probe-side neighbor geometry prepared once per frame.
+pub fn diagnose_prepared_probe(
+    probe: &Template,
+    prepared_probe: &PreparedProbe,
+    gallery: &PreparedView,
+    level: MatchLevel,
+    w: i32,
+    h: i32,
+) -> MatchDiagnostics {
+    diagnose_prepared_probe_gated(
+        probe,
+        prepared_probe,
+        gallery,
+        level,
+        w,
+        h,
+        VoteGate::ValidFlag,
+    )
+}
+
 /// [`diagnose`] with the consensus vote gate selectable.
 pub fn diagnose_gated(
     probe: &Template,
@@ -344,13 +381,31 @@ pub fn diagnose_prepared_gated(
     h: i32,
     gate: VoteGate,
 ) -> MatchDiagnostics {
+    let prepared_probe = PreparedProbe::from_template(probe);
+    diagnose_prepared_probe_gated(probe, &prepared_probe, gallery, level, w, h, gate)
+}
+
+/// [`diagnose_prepared_gated`] with the probe-side neighbor geometry reused across views.
+///
+/// Live verification compares one captured probe against every gallery view; building the
+/// probe neighbors once per frame instead of once per view roughly halves the matcher cost
+/// and lets a single touch yield several consensus frames.
+pub fn diagnose_prepared_probe_gated(
+    probe: &Template,
+    prepared_probe: &PreparedProbe,
+    gallery: &PreparedView,
+    level: MatchLevel,
+    w: i32,
+    h: i32,
+    gate: VoteGate,
+) -> MatchDiagnostics {
     let threshold = level.threshold();
     if (probe.minutiae.len() as i32) < MIN_PROBE_MINUTIAE {
         return empty_diagnostics(threshold);
     }
 
-    let probe_neighbors = prepare_probe_neighbors(probe);
-    let probe_mins = prepare_probe_neighbor_mins(probe, &probe_neighbors);
+    let probe_neighbors = &prepared_probe.neighbors;
+    let probe_mins = &prepared_probe.neighbor_mins;
     let gallery_mins_all = &gallery.template.minutiae;
 
     let mut stats_vec: Vec<AnchorStats> = Vec::with_capacity(probe.minutiae.len());
@@ -418,14 +473,10 @@ pub fn diagnose_prepared_gated(
         ([FEATURE_SENTINEL; SCORE_FEATURE_VECTOR_LEN], 0u32)
     } else {
         let anchor_order = sort_anchor_order(&stats_vec);
-        let anchor_wrs: Vec<&WorkRecord> =
-            anchor_order.iter().map(|&i| &work_records[i]).collect();
+        let anchor_wrs: Vec<&WorkRecord> = anchor_order.iter().map(|&i| &work_records[i]).collect();
         let feats = compute_feature_vector(&anchor_wrs);
         let score = score_feature_vector(&feats).max(0) as u32;
         if score > MINUTIA_STRONG_SCORE {
-            if best_anchor.is_none() {
-                best_anchor = anchor_order.first().copied();
-            }
             for s in &mut stats_vec {
                 if s.is_anchor {
                     s.strong = true;
@@ -435,8 +486,13 @@ pub fn diagnose_prepared_gated(
         (feats, score)
     };
 
-    // Consensus only if strong anchor ∧ find_valid_match (kernel@0x180008e60).
-    let consensus = if best_anchor.is_some() && find_valid_match(&stats_vec) {
+    // Compute consensus whenever the descriptor-validity predicate passes. The DLL also
+    // requires a strong anchor (MLP score > 1988), but live short contacts can have 30–36
+    // co-located anchors with valid compare tails while the top-2 MLP score stays below
+    // 1988. Skipping consensus there threw away the strongest geometric evidence we have;
+    // the verify gate still requires `valid_match`, `consensus.found`, and a peak floor.
+    let valid_match = find_valid_match(&stats_vec);
+    let consensus = if valid_match {
         let xforms: Vec<SynaQmXformRecord> = stats_vec
             .iter()
             .filter(|s| s.is_anchor)
@@ -475,14 +531,13 @@ pub fn diagnose_prepared_gated(
             transform: st.xf,
             is_anchor: st.is_anchor,
             strong: st.strong,
+            compare_match_count: st.compare.as_ref().map(|c| c.match_count),
+            compare_hamming_mean: st.compare.as_ref().map(|c| c.hamming_mean),
             top_candidates: cands.iter().take(10).cloned().collect(),
         });
     }
 
-    let top_anchor_probe_indices = [
-        anchor_order.first().copied(),
-        anchor_order.get(1).copied(),
-    ];
+    let top_anchor_probe_indices = [anchor_order.first().copied(), anchor_order.get(1).copied()];
     let best_anchor_candidates = anchor_order
         .first()
         .map(|&i| per_minutia_cands[i].iter().take(10).cloned().collect())
@@ -493,6 +548,7 @@ pub fn diagnose_prepared_gated(
         threshold,
         decision,
         consensus,
+        valid_match,
         anchor_count: anchor_order.len(),
         top_anchor_probe_indices,
         anchors: diag_anchors,
@@ -583,7 +639,13 @@ mod tests {
         for mm in &mut ts.minutiae {
             mm.x = mm.x.wrapping_add(3);
         }
-        let d = diagnose(&t, &ts, MatchLevel::Level1, DEFAULT_IMAGE_W, DEFAULT_IMAGE_H);
+        let d = diagnose(
+            &t,
+            &ts,
+            MatchLevel::Level1,
+            DEFAULT_IMAGE_W,
+            DEFAULT_IMAGE_H,
+        );
         assert!(d.anchor_count > 0);
         assert!(d.top_anchor_probe_indices[0].is_some());
         assert!(!d.best_anchor_candidates.is_empty());
@@ -606,9 +668,21 @@ mod tests {
         for mm in &mut ts.minutiae {
             mm.x = mm.x.wrapping_add(3);
         }
-        let direct = diagnose(&t, &ts, MatchLevel::Level1, DEFAULT_IMAGE_W, DEFAULT_IMAGE_H);
+        let direct = diagnose(
+            &t,
+            &ts,
+            MatchLevel::Level1,
+            DEFAULT_IMAGE_W,
+            DEFAULT_IMAGE_H,
+        );
         let prepared = crate::template_cache::PreparedView::from_template(ts);
-        let via = diagnose_prepared(&t, &prepared, MatchLevel::Level1, DEFAULT_IMAGE_W, DEFAULT_IMAGE_H);
+        let via = diagnose_prepared(
+            &t,
+            &prepared,
+            MatchLevel::Level1,
+            DEFAULT_IMAGE_W,
+            DEFAULT_IMAGE_H,
+        );
         assert_eq!(direct.score, via.score);
         assert_eq!(direct.anchor_count, via.anchor_count);
         assert_eq!(direct.decision, via.decision);
@@ -620,19 +694,24 @@ mod tests {
     fn too_weak_match_counts_skip_mlp_and_consensus() {
         // Two-minutia templates never reach MIN_PROBE; use enough minutiae but force weak pairing
         // via disjoint descriptors so every match_count stays ≤ 3.
-        let probe = tmpl(
-            (0..12)
-                .map(|i| m([i; 8], i * 10, i * 4))
-                .collect(),
-        );
+        let probe = tmpl((0..12).map(|i| m([i; 8], i * 10, i * 4)).collect());
         let gallery = tmpl(
             (0..12)
                 .map(|i| m([0xff - i; 8], i * 10 + 50, i * 4 + 20))
                 .collect(),
         );
-        let d = diagnose(&probe, &gallery, MatchLevel::Level2, DEFAULT_IMAGE_W, DEFAULT_IMAGE_H);
+        let d = diagnose(
+            &probe,
+            &gallery,
+            MatchLevel::Level2,
+            DEFAULT_IMAGE_W,
+            DEFAULT_IMAGE_H,
+        );
         assert_eq!(d.score, 0, "too-weak path writes score 0");
-        assert!(!d.consensus.found, "consensus skipped without strong anchor");
+        assert!(
+            !d.consensus.found,
+            "consensus skipped without strong anchor"
+        );
         assert!(!d.decision);
     }
 
@@ -695,10 +774,3 @@ mod tests {
         assert_eq!(order, vec![3, 2, 0, 1]);
     }
 }
-
-
-
-
-
-
-

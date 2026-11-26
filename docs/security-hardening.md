@@ -208,3 +208,52 @@ Unlocking now requires **two touches** (or one longer touch that produces two
 strict frames). Everything else is unchanged: the first strict frame is
 usually produced within 1–2 seconds, password fallback still works, and the
 reader stays idle otherwise.
+
+## 8. 2026-11-27 — one-touch strict verify, enrollment guard & suspend recovery
+
+### Root causes addressed
+
+1. **Two-touch delay vs. one-touch strict gate:** requiring two separate strict
+   captures slowed down lock-screen unlock, while dropping geometry or relaxing
+   into score-only risked false accepts (e.g., another finger scored `1879/1200`
+   with `valid=false consensus=false`).
+2. **Contaminated multi-view enrollment:** `syna-tool enroll` previously
+   accepted any dense sample whose redundancy score was low, allowing a different
+   finger touched during enrollment to be stored as another view.
+3. **Post-suspend `no app-data record in reply` loop:** after `System Suspend`,
+   `syna-tool verify` could receive `transient frame error: malformed response:
+   no app-data record in reply` on every iteration until timeout (`NO_MATCH`).
+
+### Changes
+
+- **`synaptics-prometheus-qm/src/matcher.rs` (`template_cache.rs`, `lib.rs`):**
+  - Compute geometric consensus whenever `valid_match` (`find_valid_match`)
+    passes, even when the top-2 MLP score is below `MINUTIA_STRONG_SCORE`
+    (`1988`), and expose `valid_match`, `compare_match_count`, and
+    `compare_hamming_mean` in `MatchDiagnostics`.
+  - Precompute probe neighbor contexts once per frame (`PreparedProbe`) and
+    share immutable descriptor grids via `Arc<[u8]>`.
+- **`synaptics-prometheus/src/bin/syna-tool.rs`:**
+  - **One-touch strict gate:** accept the first frame satisfying
+    `valid_match && consensus.found && consensus.peak >= 16 && score >= 400`.
+  - **Enrollment consistency guard:** target 12 views (`>= 80` minutiae each)
+    and reject any sample that does not share geometric consensus
+    (`valid_match && consensus.found && peak >= 12` or ungated `peak >= 16`)
+    with at least one already-accepted view of the same finger.
+  - **Suspend recovery:** after 5 consecutive `capture` errors in `verify`,
+    close and re-bootstrap the USB sensor session (up to 3 times per verify).
+
+### Live verification (clean 12-view template)
+
+| Scenario | Result |
+|---|---|
+| `left-index-finger` (one touch, `9998` & `1000`) | `view=3 anchors=51 score=2775/1200 valid=true consensus=true peak=51` → `MATCH` |
+| Other finger (~10 s, 70 iters against `9998`) | all frames `valid=false consensus=false peak=0` (max score `1879/1200`) → `NO_MATCH` |
+| Lock screen after `System Suspend` | `0` transient frame errors; `view=1 anchors=22 score=1282/1200 valid=true peak=22` → unlocked |
+
+### Installed live state
+
+| Item | Value |
+|---|---|
+| `/usr/local/bin/syna-tool` | `fcdf649cbf1437cc61958f481286c6abb5bc4cc001c244e127db83dcd27e8674` |
+| `/var/lib/fprint/synaptics/1000/07.tmpl` | 12 views, 14448 bytes (`0600 root:root`) |

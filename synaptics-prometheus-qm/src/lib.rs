@@ -16,9 +16,9 @@ pub mod detect;
 pub mod enroll;
 pub mod extractor;
 pub mod feature_vector;
+pub mod geometry_features;
 pub mod int_math;
 pub mod matcher;
-pub mod geometry_features;
 pub mod metviper;
 pub mod metviper_weights;
 pub mod neighbor;
@@ -32,16 +32,18 @@ pub mod work_record;
 
 pub use backend::QmBackend;
 pub use enroll::{
-    EnrollAccumulator, EnrollParams, EnrollSampleStats, EnrolledTemplate, RedundancyHit, SampleOutcome,
     DEFAULT_QUALITY_DENOM, DEFAULT_REDUNDANCY_THRESHOLD, DEFAULT_REQUIRED_MINUTIAE,
-    DEFAULT_REQUIRED_SAMPLES, REJECT_STREAK_MAX, SAMPLE_COUNT_BIAS, SUBCODE_PROBE_FAIL,
-    SUBCODE_REDUNDANT, SUBCODE_REJECT_STREAK, SUBCODE_SKIP,
+    DEFAULT_REQUIRED_SAMPLES, EnrollAccumulator, EnrollParams, EnrollSampleStats, EnrolledTemplate,
+    REJECT_STREAK_MAX, RedundancyHit, SAMPLE_COUNT_BIAS, SUBCODE_PROBE_FAIL, SUBCODE_REDUNDANT,
+    SUBCODE_REJECT_STREAK, SUBCODE_SKIP, SampleOutcome,
 };
 pub use matcher::{
-    diagnose, diagnose_prepared, AnchorDiagnostic, MatchDiagnostics, MatchResult, score,
-    score_with_dims,
+    AnchorDiagnostic, MatchDiagnostics, MatchResult, diagnose, diagnose_prepared,
+    diagnose_prepared_probe, diagnose_prepared_probe_gated, score, score_with_dims,
 };
-pub use template::{Minutia, Template, TemplateError, DEFAULT_TEMPLATE_IMAGE_H, DEFAULT_TEMPLATE_IMAGE_W};
+pub use template::{
+    DEFAULT_TEMPLATE_IMAGE_H, DEFAULT_TEMPLATE_IMAGE_W, Minutia, Template, TemplateError,
+};
 pub use template_cache::{
-    clear_prepared_cache, prepared_enrolled_cached, PreparedEnrolled, PreparedView,
+    PreparedEnrolled, PreparedProbe, PreparedView, clear_prepared_cache, prepared_enrolled_cached,
 };

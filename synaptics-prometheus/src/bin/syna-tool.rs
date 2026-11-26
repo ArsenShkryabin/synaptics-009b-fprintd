@@ -1,17 +1,17 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use synaptics_biometric::{ConditionedImage, HostBiometricBackend};
 use synaptics_prometheus::capture::{CaptureOpts, CaptureOutcome, CaptureSession};
-use synaptics_prometheus::capture_prog::capture_spec::CaptureMode;
 use synaptics_prometheus::capture_prog::ArmOverrides;
+use synaptics_prometheus::capture_prog::capture_spec::CaptureMode;
 use synaptics_prometheus::reconstruct::reconstruct_sync_frame;
 use synaptics_prometheus::session::{BootstrapOptions, DeviceContext, Session};
 use synaptics_prometheus::template_store::TemplateStore;
-use synaptics_prometheus_qm::matcher::MatchDiagnostics;
+use synaptics_prometheus_qm::matcher::{MatchDiagnostics, diagnose_prepared_probe};
 use synaptics_prometheus_qm::types::MatchLevel as QmMatchLevel;
-use synaptics_prometheus_qm::{EnrolledTemplate, QmBackend, Template};
+use synaptics_prometheus_qm::{EnrolledTemplate, PreparedProbe, PreparedView, QmBackend, Template};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -31,15 +31,74 @@ const MIN_VERIFY_PROBE_MINUTIAE: usize = 60;
 /// skipped at verify time. The live 10-view template had views with 26/40/63 minutiae.
 const MIN_VERIFY_VIEW_MINUTIAE: usize = 80;
 
-/// How many independent strict matches (score > threshold AND geometric consensus) must be
-/// observed before a finger is accepted.
-const VERIFY_STRICT_MATCHES_REQUIRED: usize = 2;
+/// Every accepted frame must have at least this many anchor transforms voting for one
+/// translation. Genuine short taps produced peaks of 30 and 36, a genuine held touch 19, and
+/// the genuine one-touch test 70. Another finger's false accept reached only 6.
+const VERIFY_MIN_CONSENSUS_PEAK: u8 = 16;
 
-/// Maximum age of the first strict match when waiting for the confirming capture.
-const VERIFY_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
+/// Minimal MLP score even on the geometric route; rejects pathological frames whose consensus
+/// comes from coincident transforms with otherwise unusable features.
+const VERIFY_MIN_SCORE: u32 = 400;
+
+/// A strict match requires all three independent signals: descriptor validity, geometric
+/// consensus, and a real peak of agreeing transforms. The 2026-11-14 negative test showed why
+/// the peak floor must apply to every route: another finger produced score 2249 with consensus
+/// but only 6 co-located transforms, which a score+consensus check alone accepted.
+fn is_strict_match(d: &MatchDiagnostics) -> bool {
+    strict_gate(d.valid_match, d.consensus, d.score)
+}
+
+fn strict_gate(
+    valid_match: bool,
+    consensus: synaptics_prometheus_qm::consensus::Consensus,
+    score: u32,
+) -> bool {
+    valid_match
+        && consensus.found
+        && consensus.peak >= VERIFY_MIN_CONSENSUS_PEAK
+        && score >= VERIFY_MIN_SCORE
+}
 
 /// Minimum number of strong views a freshly enrolled template must retain.
 const MIN_ENROLL_VIEWS: usize = 4;
+
+/// Minimum geometric agreement required for an enrollment sample against any already-accepted
+/// view of the same finger. Rejects accidental touches from a different finger without blocking
+/// valid shifted views of the enrolled finger.
+const ENROLL_MIN_VALID_PEAK: u8 = 12;
+const ENROLL_MIN_UNGATED_PEAK: u8 = 16;
+
+fn enroll_sample_matches_gallery(
+    probe: &Template,
+    gallery: &[PreparedView],
+    w: i32,
+    h: i32,
+) -> (bool, u8) {
+    if gallery.is_empty() {
+        return (true, 0);
+    }
+    let prepared_probe = PreparedProbe::from_template(probe);
+    let mut best_peak = 0u8;
+    for view in gallery {
+        let d = diagnose_prepared_probe(probe, &prepared_probe, view, QmMatchLevel::Level1, w, h);
+        if d.valid_match && d.consensus.found && d.consensus.peak >= ENROLL_MIN_VALID_PEAK {
+            return (true, d.consensus.peak);
+        }
+        let xforms: Vec<_> = d
+            .anchors
+            .iter()
+            .filter(|an| an.is_anchor)
+            .map(|an| an.transform.to_xform_record(1))
+            .collect();
+        let ungated =
+            synaptics_prometheus_qm::consensus::geometric_consensus_pick(&xforms, w, h);
+        if ungated.found && ungated.peak >= ENROLL_MIN_UNGATED_PEAK {
+            return (true, ungated.peak);
+        }
+        best_peak = best_peak.max(d.consensus.peak).max(ungated.peak);
+    }
+    (false, best_peak)
+}
 
 fn subtype_to_name(subtype: u8) -> &'static str {
     match subtype {
@@ -153,13 +212,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("Pairing with 06cb:009b sensor (flashless path)...");
             let (mut dev, (vid, pid)) = synaptics_prometheus::RawDevice::open_any()?;
             eprintln!("Opened device {vid:04x}:{pid:04x}");
-            let certstore_bytes = synaptics_prometheus::init::pair_009b_flashless(&mut dev, host_sk)?;
+            let certstore_bytes =
+                synaptics_prometheus::init::pair_009b_flashless(&mut dev, host_sk)?;
             if let Some(parent) = Path::new(out_path).parent() {
                 std::fs::create_dir_all(parent)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
                 }
             }
             std::fs::write(out_path, &certstore_bytes)?;
@@ -308,13 +369,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let mut session = Session::open_nusb(certstore)?;
             let ctx = session.bootstrap_with(BootstrapOptions::default())?;
-            let DeviceContext { cfg, factory_cal_values: fcv, vendor_cal, st8, st9, .. } = ctx;
+            let DeviceContext {
+                cfg,
+                factory_cal_values: fcv,
+                vendor_cal,
+                st8,
+                st9,
+                ..
+            } = ctx;
 
             let sync_frames = 3;
-            let spec = CaptureMode::Stream
-                .spec_with(&ArmOverrides { sync_frames: Some(sync_frames), ..Default::default() });
+            let spec = CaptureMode::Stream.spec_with(&ArmOverrides {
+                sync_frames: Some(sync_frames),
+                ..Default::default()
+            });
 
-            let mut capture = CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
+            let mut capture =
+                CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
             let (program, _) = capture.resolve(&spec).unwrap();
 
             let layout = cfg.sync_layout(sync_frames);
@@ -327,7 +398,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdout().flush()?;
 
             let mut accepted_views = 0;
-            const TARGET_VIEWS: usize = 10;
+            const TARGET_VIEWS: usize = 12;
+            let mut accepted_templates: Vec<PreparedView> = Vec::new();
             let mut ready_for_touch = false;
             let mut finger_down = false;
 
@@ -336,24 +408,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("enroll: stop requested via signal");
                     break;
                 }
-                let outcome = match capture.capture(&program, CaptureOpts::stream(sync_frames), || !STOP_REQUESTED.load(Ordering::SeqCst)) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        if STOP_REQUESTED.load(Ordering::SeqCst) {
-                            break;
+                let outcome =
+                    match capture.capture(&program, CaptureOpts::stream(sync_frames), || {
+                        !STOP_REQUESTED.load(Ordering::SeqCst)
+                    }) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            if STOP_REQUESTED.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            eprintln!("transient frame error: {e}");
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
                         }
-                        eprintln!("transient frame error: {e}");
-                        std::thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
-                };
+                    };
                 match outcome {
                     CaptureOutcome::Stream(raw) => {
                         if let Some(img) = reconstruct_sync_frame(&raw.bytes, layout, params) {
                             let px = &img.pixels;
                             let sum: u64 = px.iter().map(|&p| p as u64).sum();
                             let mean = sum as f64 / px.len() as f64;
-                            let var = px.iter().map(|&p| (p as f64 - mean).powi(2)).sum::<f64>() / px.len() as f64;
+                            let var = px.iter().map(|&p| (p as f64 - mean).powi(2)).sum::<f64>()
+                                / px.len() as f64;
 
                             // Empirical thresholds from live telemetry:
                             // Startup settling: var < 600
@@ -367,20 +443,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
 
                             if var >= 1800.0 && !finger_down {
-                                finger_down = true;
-
-                                let cond = synaptics_prometheus::reconstruct::condition_onchip(px, None, img.width, img.height);
+                                let cond = synaptics_prometheus::reconstruct::condition_onchip(
+                                    px, None, img.width, img.height,
+                                );
                                 let cond_img = ConditionedImage {
                                     pixels: &cond.pixels,
                                     width: img.width as u16,
                                     height: img.height as u16,
                                     stride: img.width as u16,
                                 };
+                                let probe = match backend.extract_template(cond_img) {
+                                    Ok(blob) => match Template::from_blob(&blob) {
+                                        Ok(t) => t,
+                                        Err(e) => {
+                                            eprintln!("enroll: probe parse error: {e:?}");
+                                            continue;
+                                        }
+                                    },
+                                    Err(e) => {
+                                        eprintln!("enroll: extract error: {e}");
+                                        continue;
+                                    }
+                                };
+                                if probe.minutiae.len() < MIN_VERIFY_VIEW_MINUTIAE {
+                                    // Finger may still be settling on the sensor; wait for a denser frame.
+                                    continue;
+                                }
+                                finger_down = true;
+
+                                let (same_finger, match_peak) = enroll_sample_matches_gallery(
+                                    &probe,
+                                    &accepted_templates,
+                                    img.width as i32,
+                                    img.height as i32,
+                                );
+                                if !same_finger {
+                                    eprintln!(
+                                        "ENROLL: rejecting mismatched finger (minutiae={}, max_peak={match_peak})",
+                                        probe.minutiae.len()
+                                    );
+                                    println!("PROGRESS:enroll-retry-scan:0");
+                                    std::io::stdout().flush()?;
+                                    continue;
+                                }
+
                                 match enroll.add_sample(cond_img) {
                                     Ok(prog) => {
                                         if prog.accepted {
                                             accepted_views = prog.views;
-                                            let pct = ((accepted_views * 100) / TARGET_VIEWS).min(100);
+                                            accepted_templates
+                                                .push(PreparedView::from_template(probe));
+                                            eprintln!(
+                                                "ENROLL: accepted view {accepted_views}/{TARGET_VIEWS} (peak={match_peak})"
+                                            );
+                                            let pct =
+                                                ((accepted_views * 100) / TARGET_VIEWS).min(100);
                                             println!("PROGRESS:enroll-stage-passed:{pct}");
                                             std::io::stdout().flush()?;
                                         } else if prog.redundant {
@@ -450,11 +567,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 vec![requested_subtype]
             };
 
-            let mut templates: Vec<(u8, Vec<Template>)> = Vec::new();
+            let mut templates: Vec<(u8, Vec<PreparedView>)> = Vec::new();
             for st in enrolled_subtypes {
                 if let Ok(Some(blob)) = store.load_blob(uid, st) {
                     match strong_enrolled_views(&blob) {
-                        Ok(views) if !views.is_empty() => templates.push((st, views)),
+                        Ok(views) if !views.is_empty() => templates.push((
+                            st,
+                            views.into_iter().map(PreparedView::from_template).collect(),
+                        )),
                         Ok(_) => eprintln!(
                             "VERIFY: finger {st} has no views with >= {MIN_VERIFY_VIEW_MINUTIAE} minutiae; skipped"
                         ),
@@ -474,64 +594,112 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "certstore.bin"
             };
 
-            let mut session = Session::open_nusb(certstore)?;
-            let ctx = session.bootstrap_with(BootstrapOptions::default())?;
-            let DeviceContext { cfg, factory_cal_values: fcv, vendor_cal, st8, st9, .. } = ctx;
-
             let sync_frames = 3;
-            let spec = CaptureMode::Stream
-                .spec_with(&ArmOverrides { sync_frames: Some(sync_frames), ..Default::default() });
-
-            let mut capture = CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
-            let (program, _) = capture.resolve(&spec).unwrap();
-
-            let layout = cfg.sync_layout(sync_frames);
-            let params = synaptics_prometheus::reconstruct::recon_params(cfg.prog.program).unwrap();
+            let spec = CaptureMode::Stream.spec_with(&ArmOverrides {
+                sync_frames: Some(sync_frames),
+                ..Default::default()
+            });
 
             let backend = QmBackend::new();
 
-            println!("STATUS:READY");
-            std::io::stdout().flush()?;
-
             let mut matched_finger = None;
-            // First strict match (score > threshold AND geometric consensus). A second,
-            // independent strict capture within the window is required before accepting.
-            let mut pending: Option<(u8, Instant)> = None;
+            // One touch is enough: accept the first strict frame from the current contact.
             // Manual diagnostics: `SYNA_VERIFY_ITERS` lengthens the capture window and
             // `SYNA_VERIFY_DEBUG` logs every frame's contrast (including sub-threshold frames).
-            let max_iters: usize = std::env::var("SYNA_VERIFY_ITERS")
+            let mut remaining_iters: usize = std::env::var("SYNA_VERIFY_ITERS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(300);
             let debug_frames = std::env::var_os("SYNA_VERIFY_DEBUG").is_some();
 
-            for _ in 0..max_iters {
-                if STOP_REQUESTED.load(Ordering::SeqCst) {
-                    eprintln!("verify: stop requested via signal");
+            // After suspend/resume the sensor can briefly emit `no app-data record in reply`
+            // on every frame until the USB session is re-bootstrapped. Reopen after 5 in a row.
+            const MAX_VERIFY_REINITS: usize = 3;
+            const CONSECUTIVE_ERRORS_BEFORE_REINIT: usize = 5;
+
+            for reinit in 0..=MAX_VERIFY_REINITS {
+                if STOP_REQUESTED.load(Ordering::SeqCst)
+                    || matched_finger.is_some()
+                    || remaining_iters == 0
+                {
                     break;
                 }
-                let outcome = match capture.capture(&program, CaptureOpts::stream(sync_frames), || !STOP_REQUESTED.load(Ordering::SeqCst)) {
-                    Ok(o) => o,
-                    Err(e) => {
-                        if STOP_REQUESTED.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        eprintln!("transient frame error: {e}");
-                        std::thread::sleep(Duration::from_millis(50));
-                        continue;
+
+                let mut session = Session::open_nusb(certstore)?;
+                let ctx = session.bootstrap_with(BootstrapOptions::default())?;
+                let DeviceContext {
+                    cfg,
+                    factory_cal_values: fcv,
+                    vendor_cal,
+                    st8,
+                    st9,
+                    ..
+                } = ctx;
+
+                let mut capture =
+                    CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
+                let (program, _) = capture.resolve(&spec).unwrap();
+                let layout = cfg.sync_layout(sync_frames);
+                let params =
+                    synaptics_prometheus::reconstruct::recon_params(cfg.prog.program).unwrap();
+
+                if reinit == 0 {
+                    println!("STATUS:READY");
+                    std::io::stdout().flush()?;
+                }
+
+                let mut consecutive_errors: usize = 0;
+
+                while remaining_iters > 0 {
+                    if STOP_REQUESTED.load(Ordering::SeqCst) {
+                        eprintln!("verify: stop requested via signal");
+                        break;
                     }
-                };
-                match outcome {
+                    remaining_iters -= 1;
+
+                    let outcome =
+                        match capture.capture(&program, CaptureOpts::stream(sync_frames), || {
+                            !STOP_REQUESTED.load(Ordering::SeqCst)
+                        }) {
+                            Ok(o) => {
+                                consecutive_errors = 0;
+                                o
+                            }
+                            Err(e) => {
+                                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                consecutive_errors += 1;
+                                eprintln!("transient frame error: {e}");
+                                if consecutive_errors >= CONSECUTIVE_ERRORS_BEFORE_REINIT
+                                    && reinit < MAX_VERIFY_REINITS
+                                {
+                                    eprintln!(
+                                        "verify: {consecutive_errors} consecutive frame errors; reinitializing sensor session"
+                                    );
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        };
+                    match outcome {
                     CaptureOutcome::Stream(raw) => {
                         if let Some(img) = reconstruct_sync_frame(&raw.bytes, layout, params) {
                             let mut sum: u64 = 0;
-                            for &p in &img.pixels { sum += p as u64; }
+                            for &p in &img.pixels {
+                                sum += p as u64;
+                            }
                             let _avg = sum as f64 / img.pixels.len() as f64;
                             let mut min = 255u8;
                             let mut max = 0u8;
                             for &p in &img.pixels {
-                                if p < min { min = p; }
-                                if p > max { max = p; }
+                                if p < min {
+                                    min = p;
+                                }
+                                if p > max {
+                                    max = p;
+                                }
                             }
                             let diff = max as i32 - min as i32;
 
@@ -539,7 +707,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 eprintln!("FRAME: diff={diff} (below threshold)");
                             }
                             if diff > 175 {
-                                let cond = synaptics_prometheus::reconstruct::condition_onchip(&img.pixels, None, img.width, img.height);
+                                let cond = synaptics_prometheus::reconstruct::condition_onchip(
+                                    &img.pixels,
+                                    None,
+                                    img.width,
+                                    img.height,
+                                );
                                 let cond_img = ConditionedImage {
                                     pixels: &cond.pixels,
                                     width: img.width as u16,
@@ -555,53 +728,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     "VERIFY: skip sparse probe ({probe_min} < {MIN_VERIFY_PROBE_MINUTIAE} minutiae)"
                                                 );
                                             } else {
+                                                let prepared_probe =
+                                                    PreparedProbe::from_template(&probe);
                                                 for (st, views) in &templates {
-                                                    let mut best: Option<(usize, MatchDiagnostics)> = None;
+                                                    let mut best: Option<(
+                                                        usize,
+                                                        MatchDiagnostics,
+                                                    )> = None;
+                                                    let mut strict_hit: Option<(
+                                                        usize,
+                                                        MatchDiagnostics,
+                                                    )> = None;
                                                     for (vi, view) in views.iter().enumerate() {
-                                                        let d = synaptics_prometheus_qm::matcher::diagnose(
+                                                        let d = diagnose_prepared_probe(
                                                             &probe,
+                                                            &prepared_probe,
                                                             view,
                                                             QmMatchLevel::Level1,
                                                             img.width as i32,
                                                             img.height as i32,
                                                         );
-                                                        if best.as_ref().is_none_or(|(_, b)| d.score > b.score) {
+                                                        // A strict match on *any* gallery view is
+                                                        // sufficient; do not require the highest
+                                                        // score to be the one with consensus.
+                                                        if is_strict_match(&d) {
+                                                            strict_hit = Some((vi, d));
+                                                            break;
+                                                        }
+                                                        if best
+                                                            .as_ref()
+                                                            .is_none_or(|(_, b)| d.score > b.score)
+                                                        {
                                                             best = Some((vi, d));
                                                         }
                                                     }
-                                                    let Some((vi, d)) = best else { continue };
-                                                    // DLL-faithful strict gate: geometric consensus
-                                                    // AND score above the level threshold. A loose
-                                                    // score-only decision caused the 2026-11-13
-                                                    // false accept (score 2469, consensus=false).
-                                                    let strict = d.consensus.found && d.score > d.threshold;
+                                                    let Some((vi, d)) = strict_hit.or(best) else {
+                                                        continue;
+                                                    };
+                                                    // Strict gate: never score-only. Accept either
+                                                    // score+consensus or the validated one-touch
+                                                    // geometric route (valid compares + peak floor).
+                                                    // The 2026-11-13 false accept was score-only
+                                                    // (score 2469, consensus=false).
+                                                    let strict = is_strict_match(&d);
+                                                    let best_cmp = d
+                                                        .anchors
+                                                        .iter()
+                                                        .filter_map(|a| {
+                                                            a.compare_match_count.map(|mc| {
+                                                                (
+                                                                    mc,
+                                                                    a.compare_hamming_mean
+                                                                        .unwrap_or(-1),
+                                                                )
+                                                            })
+                                                        })
+                                                        .max();
                                                     eprintln!(
                                                         "VERIFY: diff={diff} probe_min={probe_min} view={vi} \
-                                                         anchors={} score={}/{} consensus={} strict={}",
+                                                         anchors={} score={}/{} valid={} consensus={} peak={} cmp={:?} strict={}",
                                                         d.anchor_count,
                                                         d.score,
                                                         d.threshold,
+                                                        d.valid_match,
                                                         d.consensus.found,
+                                                        d.consensus.peak,
+                                                        best_cmp,
                                                         strict
                                                     );
                                                     if strict {
-                                                        let confirmed = pending.is_some_and(|(pst, at)| {
-                                                            pst == *st
-                                                                && at.elapsed() <= VERIFY_CONFIRM_WINDOW
-                                                        });
-                                                        if confirmed {
-                                                            eprintln!(
-                                                                "VERIFY: strict match confirmed for {} ({VERIFY_STRICT_MATCHES_REQUIRED}/{VERIFY_STRICT_MATCHES_REQUIRED})",
-                                                                subtype_to_name(*st)
-                                                            );
-                                                            matched_finger = Some(*st);
-                                                        } else {
-                                                            pending = Some((*st, Instant::now()));
-                                                            eprintln!(
-                                                                "VERIFY: strict match 1/{VERIFY_STRICT_MATCHES_REQUIRED} for {}; touch again to confirm",
-                                                                subtype_to_name(*st)
-                                                            );
-                                                        }
+                                                        eprintln!(
+                                                            "VERIFY: one-touch strict match for {} (score={}, peak={}, valid={})",
+                                                            subtype_to_name(*st),
+                                                            d.score,
+                                                            d.consensus.peak,
+                                                            d.valid_match
+                                                        );
+                                                        matched_finger = Some(*st);
                                                         break;
                                                     }
                                                 }
@@ -620,9 +823,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {}
                 }
                 std::thread::sleep(Duration::from_millis(80));
-            }
+                }
 
-            let _ = capture.finish();
+                let _ = capture.finish();
+                if consecutive_errors >= CONSECUTIVE_ERRORS_BEFORE_REINIT
+                    && reinit < MAX_VERIFY_REINITS
+                    && !STOP_REQUESTED.load(Ordering::SeqCst)
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
 
             if let Some(st) = matched_finger {
                 println!("MATCH:{}", subtype_to_name(st));
@@ -640,4 +850,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use synaptics_prometheus_qm::consensus::Consensus;
+
+    fn consensus(found: bool, peak: u8) -> Consensus {
+        Consensus {
+            found,
+            occupied: peak as usize,
+            peak,
+        }
+    }
+
+    #[test]
+    fn strict_gate_accepts_only_strong_geometry() {
+        assert!(strict_gate(true, consensus(true, 16), 400));
+        assert!(strict_gate(true, consensus(true, 70), 2401));
+        assert!(!strict_gate(true, consensus(true, 15), 3000));
+        assert!(!strict_gate(true, consensus(false, 70), 3000));
+        assert!(!strict_gate(false, consensus(true, 70), 3000));
+        assert!(!strict_gate(true, consensus(true, 70), 399));
+    }
 }

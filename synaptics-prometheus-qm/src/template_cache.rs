@@ -12,10 +12,10 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::geometry_features::{descriptor_grid_init, NeighborMin};
+use crate::enroll::EnrolledTemplate;
+use crate::geometry_features::{NeighborMin, descriptor_grid_init};
 use crate::neighbor::MinutiaNeighbors;
 use crate::template::{Minutia, Template, TemplateError};
-use crate::enroll::EnrolledTemplate;
 
 /// FNV-ish digest of an opaque enrollment blob — cache key only, not a crypto hash.
 pub fn blob_digest(blob: &[u8]) -> u64 {
@@ -34,7 +34,7 @@ fn to_neighbor_min(m: &Minutia) -> NeighborMin {
 }
 
 /// Cached descriptor grids: `(width, height, per-gallery-minutia grid bytes)`, rebuilt on dim change.
-type DescriptorGrids = Option<(u8, u8, Vec<Vec<u8>>)>;
+type DescriptorGrids = Option<(u8, u8, Vec<Arc<[u8]>>)>;
 
 /// One gallery view with precomputed per-minutia neighbor contexts.
 #[derive(Debug)]
@@ -73,11 +73,15 @@ impl PreparedView {
         }
     }
 
-    /// Ensure per-minutia descriptor grids exist for `(w, h)`; return a clone of the grid for `gi`.
-    pub fn descriptor_grid(&self, gi: usize, w: u8, h: u8) -> Vec<u8> {
+    /// Ensure per-minutia descriptor grids exist for `(w, h)`; return a cheap shared handle
+    /// for `gi`. The grid is immutable once built, so cloning an `Arc` avoids copying 8 KiB
+    /// per probe minutia per view on every captured frame.
+    pub fn descriptor_grid(&self, gi: usize, w: u8, h: u8) -> Arc<[u8]> {
         let mut guard = self.grids.lock().unwrap_or_else(|e| e.into_inner());
         let need_rebuild = match &*guard {
-            Some((cw, ch, grids)) => *cw != w || *ch != h || grids.len() != self.neighbor_mins.len(),
+            Some((cw, ch, grids)) => {
+                *cw != w || *ch != h || grids.len() != self.neighbor_mins.len()
+            }
             None => true,
         };
         if need_rebuild {
@@ -86,14 +90,15 @@ impl PreparedView {
                 let pos: Vec<(i32, i32)> = mins.iter().map(|m| (m.x, m.y)).collect();
                 let mut grid = vec![0u8; w as usize * h as usize];
                 descriptor_grid_init(&mut grid, w, h, &pos);
-                grids.push(grid);
+                grids.push(Arc::from(grid));
             }
             *guard = Some((w, h, grids));
         }
         guard
             .as_ref()
-            .and_then(|(_, _, grids)| grids.get(gi).cloned())
-            .unwrap_or_else(|| vec![0xff; w as usize * h as usize])
+            .and_then(|(_, _, grids)| grids.get(gi))
+            .cloned()
+            .unwrap_or_else(|| Arc::from(vec![0xff; w as usize * h as usize]))
     }
 }
 
@@ -138,7 +143,9 @@ pub fn prepared_enrolled_cached(blob: &[u8]) -> Result<Arc<PreparedEnrolled>, Te
     let prepared = Arc::new(PreparedEnrolled::from_blob(blob)?);
     let mut guard = global_cache().lock().unwrap_or_else(|e| e.into_inner());
     // Another thread may have inserted while we parsed.
-    Ok(Arc::clone(guard.entry(dig).or_insert_with(|| Arc::clone(&prepared))))
+    Ok(Arc::clone(
+        guard.entry(dig).or_insert_with(|| Arc::clone(&prepared)),
+    ))
 }
 
 /// Empty the process-wide gallery cache (tests / gallery wipe).
@@ -171,4 +178,22 @@ pub fn prepare_probe_neighbor_mins(
                 .collect()
         })
         .collect()
+}
+
+/// Probe-side geometry prepared once per captured frame and reused against every gallery view.
+#[derive(Debug)]
+pub struct PreparedProbe {
+    pub neighbors: Vec<MinutiaNeighbors>,
+    pub neighbor_mins: Vec<Vec<NeighborMin>>,
+}
+
+impl PreparedProbe {
+    pub fn from_template(probe: &Template) -> Self {
+        let neighbors = prepare_probe_neighbors(probe);
+        let neighbor_mins = prepare_probe_neighbor_mins(probe, &neighbors);
+        Self {
+            neighbors,
+            neighbor_mins,
+        }
+    }
 }
