@@ -410,7 +410,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdout().flush()?;
 
             let mut accepted_views = 0;
-            const TARGET_VIEWS: usize = 12;
+            const TARGET_VIEWS: usize = 16;
             let mut accepted_templates: Vec<PreparedView> = Vec::new();
             let mut ready_for_touch = false;
             let mut finger_down = false;
