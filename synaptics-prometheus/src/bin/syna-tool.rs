@@ -59,6 +59,18 @@ fn strict_gate(
         && score >= VERIFY_MIN_SCORE
 }
 
+/// Adaptive polling backoff during idle lock-screen waits: zero delay while a finger is
+/// touching, short 60ms delay right after touch/startup, and 180ms once the sensor stays idle.
+fn idle_poll_delay_ms(idle_streak: usize) -> u64 {
+    if idle_streak == 0 {
+        0
+    } else if idle_streak < 5 {
+        60
+    } else {
+        180
+    }
+}
+
 /// Minimum number of strong views a freshly enrolled template must retain.
 const MIN_ENROLL_VIEWS: usize = 4;
 
@@ -616,6 +628,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // on every frame until the USB session is re-bootstrapped. Reopen after 5 in a row.
             const MAX_VERIFY_REINITS: usize = 3;
             const CONSECUTIVE_ERRORS_BEFORE_REINIT: usize = 5;
+            let mut idle_streak: usize = 0;
 
             for reinit in 0..=MAX_VERIFY_REINITS {
                 if STOP_REQUESTED.load(Ordering::SeqCst)
@@ -704,10 +717,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let diff = max as i32 - min as i32;
 
-                            if diff <= 175 && debug_frames {
-                                eprintln!("FRAME: diff={diff} (below threshold)");
+                            if diff <= 175 {
+                                idle_streak = idle_streak.saturating_add(1);
+                                if debug_frames {
+                                    eprintln!("FRAME: diff={diff} (below threshold)");
+                                }
                             }
                             if diff > 175 {
+                                idle_streak = 0;
                                 sleep_idle = false;
                                 let cond = synaptics_prometheus::reconstruct::condition_onchip(
                                     &img.pixels,
@@ -825,7 +842,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {}
                 }
                 if sleep_idle {
-                    std::thread::sleep(Duration::from_millis(80));
+                    let delay_ms = idle_poll_delay_ms(idle_streak.max(1));
+                    std::thread::sleep(Duration::from_millis(delay_ms));
                 }
                 }
 
@@ -877,5 +895,39 @@ mod tests {
         assert!(!strict_gate(true, consensus(false, 70), 3000));
         assert!(!strict_gate(false, consensus(true, 70), 3000));
         assert!(!strict_gate(true, consensus(true, 70), 399));
+    }
+
+    #[test]
+    fn idle_poll_delay_scales_with_streak() {
+        assert_eq!(idle_poll_delay_ms(0), 0);
+        assert_eq!(idle_poll_delay_ms(1), 60);
+        assert_eq!(idle_poll_delay_ms(4), 60);
+        assert_eq!(idle_poll_delay_ms(5), 180);
+        assert_eq!(idle_poll_delay_ms(100), 180);
+    }
+
+    #[test]
+    fn enroll_guard_accepts_empty_and_rejects_disjoint_gallery() {
+        use synaptics_prometheus_qm::Minutia;
+        let make_tmpl = |offset: u8| Template {
+            descriptor: [offset; 8],
+            minutiae: (0..24)
+                .map(|i| Minutia {
+                    x: (i * 5 + 10) % 130,
+                    y: (i * 2 + 5) % 50,
+                    angle_deg: (i as u16 % 12) * 15,
+                    descriptor: [i.wrapping_add(offset); 8],
+                })
+                .collect(),
+            split: 12,
+            field_0c: 0,
+        };
+        let t0 = make_tmpl(0);
+        assert_eq!(enroll_sample_matches_gallery(&t0, &[], 144, 56), (true, 0));
+
+        let gallery = vec![PreparedView::from_template(t0.clone())];
+        let disjoint = make_tmpl(128);
+        let (ok, _) = enroll_sample_matches_gallery(&disjoint, &gallery, 144, 56);
+        assert!(!ok);
     }
 }
