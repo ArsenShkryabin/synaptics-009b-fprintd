@@ -52,16 +52,24 @@ COLOR_TEXT_MAIN = QColor("#c0caf5")
 COLOR_TEXT_SUB = QColor("#a9b1d6")
 COLOR_TEXT_MUTED = QColor("#565f89")
 
+TOTAL_STAGES = 16
+
 STAGE_HINTS = [
-    ("Положите центр пальца", "Прижмите подушечку пальца прямо к сканеру"),
+    ("Положите центр пальца", "Прижмите подушечку пальца ровно в центр сканера"),
     ("Слегка сместите центр", "Приложите центр пальца со сдвигом на миллиметр"),
+    ("Сместите немного вверх", "Сдвиньте подушечку чуть выше центра"),
+    ("Сместите немного вниз", "Сдвиньте подушечку чуть ниже центра"),
     ("Наклоните палец влево", "Прикоснитесь левым боком подушечки пальца"),
-    ("Ещё раз левым краем", "Зафиксируйте левую сторону отпечатка"),
+    ("Ещё раз левым краем", "Зафиксируйте левую сторону отпечатка со сдвигом"),
     ("Наклоните палец вправо", "Прикоснитесь правым боком подушечки пальца"),
-    ("Ещё раз правым краем", "Зафиксируйте правую сторону отпечатка"),
+    ("Ещё раз правым краем", "Зафиксируйте правую сторону отпечатка со сдвигом"),
     ("Приложите кончик пальца", "Коснитесь верхней частью подушечки"),
     ("Ещё раз кончиком пальца", "Зафиксируйте верхнюю зону отпечатка"),
-    ("Ваш обычный рабочий наклон", "Приложите палец так, как вы держите руку при работе"),
+    ("Нижняя часть подушечки", "Приложите палец чуть ближе к сгибу"),
+    ("Лёгкий поворот влево", "Поверните палец на пару градусов против часовой"),
+    ("Лёгкий поворот вправо", "Поверните палец на пару градусов по часовой"),
+    ("Ваш рабочий наклон", "Приложите палец так, как держите руку при работе"),
+    ("Повтор рабочего хвата", "Коснитесь ещё раз привычным быстрым движением"),
     ("Финальное касание", "Приложите палец свободно для завершения охвата"),
 ]
 
@@ -121,7 +129,7 @@ class EnrollWorker(QThread):
                     elif "enroll-retry-scan" in line:
                         self.status_hint_signal.emit(
                             "RETRY",
-                            "Касание смазано — приложите палец ещё раз"
+                            "Ракурс отклонён или смазан — приложите тот же палец ближе к центру"
                         )
                     elif "enroll-completed" in line:
                         self.completed_signal.emit(True)
@@ -261,7 +269,8 @@ class TouchIdFingerprint(QWidget):
             self.update()
 
     def set_stage(self, stage):
-        self.target_stage = min(10, max(0, stage))
+        scaled = (min(TOTAL_STAGES, max(0, stage)) * 10.0) / TOTAL_STAGES
+        self.target_stage = scaled
 
     def set_success(self, success):
         self.is_success = success
@@ -395,18 +404,18 @@ class MainWindow(QWidget):
         layout.addSpacing(10)
 
         dots_layout = QHBoxLayout()
-        dots_layout.setSpacing(8)
+        dots_layout.setSpacing(6)
         dots_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.dots = []
-        for _ in range(10):
+        for _ in range(TOTAL_STAGES):
             dot = QFrame()
-            dot.setFixedSize(8, 8)
-            dot.setStyleSheet(f"background-color: {COLOR_RIDGE_EMPTY.name()}; border-radius: 4px;")
+            dot.setFixedSize(7, 7)
+            dot.setStyleSheet(f"background-color: {COLOR_RIDGE_EMPTY.name()}; border-radius: 3px;")
             dots_layout.addWidget(dot)
             self.dots.append(dot)
         layout.addLayout(dots_layout)
 
-        self.step_label = QLabel("Шаг 1 из 10")
+        self.step_label = QLabel(f"Шаг 1 из {TOTAL_STAGES}")
         self.step_label.setStyleSheet("font-size: 12px; color: #565f89; font-weight: 500;")
         self.step_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.step_label)
@@ -422,11 +431,11 @@ class MainWindow(QWidget):
     def update_dots(self):
         for idx, dot in enumerate(self.dots):
             if idx < self.current_stage:
-                dot.setStyleSheet(f"background-color: {COLOR_SUCCESS.name()}; border-radius: 4px;")
+                dot.setStyleSheet(f"background-color: {COLOR_SUCCESS.name()}; border-radius: 3px;")
             elif idx == self.current_stage:
-                dot.setStyleSheet(f"background-color: {COLOR_ACCENT.name()}; border-radius: 4px;")
+                dot.setStyleSheet(f"background-color: {COLOR_ACCENT.name()}; border-radius: 3px;")
             else:
-                dot.setStyleSheet(f"background-color: {COLOR_RIDGE_EMPTY.name()}; border-radius: 4px;")
+                dot.setStyleSheet(f"background-color: {COLOR_RIDGE_EMPTY.name()}; border-radius: 3px;")
 
     def update_prompt(self):
         if self.current_stage < len(STAGE_HINTS):
@@ -434,7 +443,7 @@ class MainWindow(QWidget):
             self.title_label.setText(title)
             self.desc_label.setText(desc)
             self.desc_label.setStyleSheet("font-size: 13px; color: #a9b1d6;")
-            self.step_label.setText(f"Шаг {self.current_stage + 1} из 10")
+            self.step_label.setText(f"Шаг {self.current_stage + 1} из {TOTAL_STAGES}")
             self.fingerprint_widget.set_stage(self.current_stage)
             self.update_dots()
         else:
@@ -444,7 +453,7 @@ class MainWindow(QWidget):
         self.is_enrolled = True
         self.fingerprint_widget.set_success(True)
         self.title_label.setText("Отпечаток настроен")
-        self.desc_label.setText("Все 10 ракурсов записаны. Ноутбук готов к быстрой разблокировке под любым углом!")
+        self.desc_label.setText("Ракурсы записаны с проверкой геометрии. Ноутбук готов к быстрой разблокировке!")
         self.desc_label.setStyleSheet("font-size: 13px; color: #9ece6a;")
         self.step_label.setText("Готово к использованию")
         self.update_dots()

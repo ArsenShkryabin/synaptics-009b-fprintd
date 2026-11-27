@@ -36,14 +36,16 @@ const MIN_VERIFY_VIEW_MINUTIAE: usize = 80;
 /// the genuine one-touch test 70. Another finger's false accept reached only 6.
 const VERIFY_MIN_CONSENSUS_PEAK: u8 = 16;
 
-/// Minimal MLP score even on the geometric route; rejects pathological frames whose consensus
-/// comes from coincident transforms with otherwise unusable features.
+/// Minimal MLP score for moderate geometric peaks (16..23); rejects coincidental alignments.
 const VERIFY_MIN_SCORE: u32 = 400;
 
-/// A strict match requires all three independent signals: descriptor validity, geometric
-/// consensus, and a real peak of agreeing transforms. The 2026-11-14 negative test showed why
-/// the peak floor must apply to every route: another finger produced score 2249 with consensus
-/// but only 6 co-located transforms, which a score+consensus check alone accepted.
+/// High-confidence geometric consensus peak that bypasses the MLP score floor when
+/// `valid_match` already holds (live lock-screen touches produced `peak=21, score=0` and
+/// `peak=46, score=124` while wrong fingers never exceeded `peak=9` with `valid_match`).
+const VERIFY_HIGH_PEAK_OVERRIDE: u8 = 24;
+
+/// A strict match requires descriptor validity, geometric consensus, and either a strong
+/// peak+score pair or an overwhelming geometric consensus peak (`>= 24`).
 fn is_strict_match(d: &MatchDiagnostics) -> bool {
     strict_gate(d.valid_match, d.consensus, d.score)
 }
@@ -55,8 +57,8 @@ fn strict_gate(
 ) -> bool {
     valid_match
         && consensus.found
-        && consensus.peak >= VERIFY_MIN_CONSENSUS_PEAK
-        && score >= VERIFY_MIN_SCORE
+        && ((consensus.peak >= VERIFY_MIN_CONSENSUS_PEAK && score >= VERIFY_MIN_SCORE)
+            || consensus.peak >= VERIFY_HIGH_PEAK_OVERRIDE)
 }
 
 /// Adaptive polling backoff during idle lock-screen waits: zero delay while a finger is
@@ -891,10 +893,13 @@ mod tests {
     fn strict_gate_accepts_only_strong_geometry() {
         assert!(strict_gate(true, consensus(true, 16), 400));
         assert!(strict_gate(true, consensus(true, 70), 2401));
+        assert!(strict_gate(true, consensus(true, 24), 0));
+        assert!(strict_gate(true, consensus(true, 46), 124));
+        assert!(!strict_gate(true, consensus(true, 23), 399));
         assert!(!strict_gate(true, consensus(true, 15), 3000));
         assert!(!strict_gate(true, consensus(false, 70), 3000));
         assert!(!strict_gate(false, consensus(true, 70), 3000));
-        assert!(!strict_gate(true, consensus(true, 70), 399));
+        assert!(!strict_gate(true, consensus(true, 16), 399));
     }
 
     #[test]
