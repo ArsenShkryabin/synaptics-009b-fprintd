@@ -714,13 +714,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let mut capture =
                     CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
-                let spec_first = CaptureMode::Identify.canonical();
-                let spec_next = CaptureMode::Identify.spec_with(&ArmOverrides {
-                    recon_flags: Some(0x13),
-                    ..Default::default()
-                });
-                let (prog_first, _) = capture.resolve(&spec_first).unwrap();
-                let (prog_next, _) = capture.resolve(&spec_next).unwrap();
+                let spec = CaptureMode::Identify.canonical();
+                let (prog, _) = capture.resolve(&spec).unwrap();
 
                 println!("STATUS:READY");
                 std::io::stdout().flush()?;
@@ -733,11 +728,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         break;
                     }
-                    let prog = if attempt == 0 {
-                        &prog_first
-                    } else {
-                        &prog_next
-                    };
                     let mut opts = CaptureOpts::polled(
                         synaptics_prometheus::capture::MatcherSubmode::PolledIdentify,
                         true,
@@ -746,7 +736,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let step_deadline = std::time::Instant::now() + Duration::from_secs(10);
                     let stop_at = step_deadline.min(deadline);
 
-                    match capture.capture(prog, opts, || {
+                    match capture.capture(&prog, opts, || {
                         !STOP_REQUESTED.load(Ordering::SeqCst)
                             && std::time::Instant::now() < stop_at
                     }) {
@@ -770,6 +760,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         Ok(CaptureOutcome::NoFrame { arm_status }) => {
+                            eprintln!(
+                                "VERIFY(polled[{attempt}]): no frame (arm_status={arm_status:#06x})"
+                            );
                             if arm_status != 0x0000 && arm_status != 0x0412 {
                                 eprintln!(
                                     "verify: polled arm failed ({arm_status:#06x}); falling back to stream"
