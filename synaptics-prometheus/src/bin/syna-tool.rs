@@ -114,6 +114,91 @@ fn enroll_sample_matches_gallery(
     (false, best_peak)
 }
 
+/// Extract a probe template from conditioned pixels and match it against enrolled views
+/// under the strict geometric gate.
+fn match_conditioned_probe(
+    backend: &QmBackend,
+    pixels: &[u8],
+    w: u16,
+    h: u16,
+    templates: &[(u8, Vec<PreparedView>)],
+    tag: &str,
+) -> Option<u8> {
+    let cond_img = ConditionedImage {
+        pixels,
+        width: w,
+        height: h,
+        stride: w,
+    };
+    let probe_blob = match backend.extract_template(cond_img) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("EXTRACT_ERROR: {e:?}");
+            return None;
+        }
+    };
+    let probe = match Template::from_blob(&probe_blob) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("PROBE_PARSE_ERROR: {e:?}");
+            return None;
+        }
+    };
+    let probe_min = probe.minutiae.len();
+    if probe_min < MIN_VERIFY_PROBE_MINUTIAE {
+        eprintln!("VERIFY: skip sparse probe ({probe_min} < {MIN_VERIFY_PROBE_MINUTIAE} minutiae)");
+        return None;
+    }
+    let prepared_probe = PreparedProbe::from_template(&probe);
+    for (st, views) in templates {
+        let mut best: Option<(usize, MatchDiagnostics)> = None;
+        for (vi, view) in views.iter().enumerate() {
+            let d = diagnose_prepared_probe(
+                &probe,
+                &prepared_probe,
+                view,
+                QmMatchLevel::Level1,
+                w as i32,
+                h as i32,
+            );
+            if is_strict_match(&d) {
+                best = Some((vi, d));
+                break;
+            }
+            if best.as_ref().is_none_or(|(_, b)| d.score > b.score) {
+                best = Some((vi, d));
+            }
+        }
+        let Some((vi, d)) = best else {
+            continue;
+        };
+        let strict = is_strict_match(&d);
+        let best_cmp = d
+            .anchors
+            .iter()
+            .filter_map(|a| {
+                a.compare_match_count
+                    .map(|mc| (mc, a.compare_hamming_mean.unwrap_or(-1)))
+            })
+            .max();
+        eprintln!(
+            "VERIFY({tag}): probe_min={probe_min} view={vi} anchors={} score={}/{} valid={} consensus={} peak={} cmp={best_cmp:?} strict={strict}",
+            d.anchor_count, d.score, d.threshold, d.valid_match, d.consensus.found, d.consensus.peak,
+        );
+        if strict {
+            eprintln!(
+                "VERIFY: one-touch strict match for {} (score={}, peak={}, valid={})",
+                subtype_to_name(*st),
+                d.score,
+                d.consensus.peak,
+                d.valid_match
+            );
+            return Some(*st);
+        }
+    }
+    None
+}
+
 fn subtype_to_name(subtype: u8) -> &'static str {
     match subtype {
         1 => "right-thumb",
@@ -608,38 +693,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "certstore.bin"
             };
 
-            let sync_frames = 3;
-            let spec = CaptureMode::Stream.spec_with(&ArmOverrides {
-                sync_frames: Some(sync_frames),
-                ..Default::default()
-            });
-
             let backend = QmBackend::new();
-
             let mut matched_finger = None;
-            // One touch is enough: accept the first strict frame from the current contact.
-            // Manual diagnostics: `SYNA_VERIFY_ITERS` lengthens the capture window and
-            // `SYNA_VERIFY_DEBUG` logs every frame's contrast (including sub-threshold frames).
-            let mut remaining_iters: usize = std::env::var("SYNA_VERIFY_ITERS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(300);
-            let debug_frames = std::env::var_os("SYNA_VERIFY_DEBUG").is_some();
+            let mut ready_printed = false;
+            let force_stream = std::env::var_os("SYNA_VERIFY_STREAM").is_some();
+            let mut fallback_to_stream = force_stream;
 
-            // After suspend/resume the sensor can briefly emit `no app-data record in reply`
-            // on every frame until the USB session is re-bootstrapped. Reopen after 5 in a row.
-            const MAX_VERIFY_REINITS: usize = 3;
-            const CONSECUTIVE_ERRORS_BEFORE_REINIT: usize = 5;
-            let mut idle_streak: usize = 0;
-
-            for reinit in 0..=MAX_VERIFY_REINITS {
-                if STOP_REQUESTED.load(Ordering::SeqCst)
-                    || matched_finger.is_some()
-                    || remaining_iters == 0
-                {
-                    break;
-                }
-
+            // Primary path: Windows-style Polled 0x51 (EP-0x83 finger wait -> 144x56 frame).
+            if !force_stream {
                 let mut session = Session::open_nusb(certstore)?;
                 let ctx = session.bootstrap_with(BootstrapOptions::default())?;
                 let DeviceContext {
@@ -653,208 +714,233 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let mut capture =
                     CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
-                let (program, _) = capture.resolve(&spec).unwrap();
-                let layout = cfg.sync_layout(sync_frames);
-                let params =
-                    synaptics_prometheus::reconstruct::recon_params(cfg.prog.program).unwrap();
+                let spec_first = CaptureMode::Identify.canonical();
+                let spec_next = CaptureMode::Identify.spec_with(&ArmOverrides {
+                    recon_flags: Some(0x13),
+                    ..Default::default()
+                });
+                let (prog_first, _) = capture.resolve(&spec_first).unwrap();
+                let (prog_next, _) = capture.resolve(&spec_next).unwrap();
 
-                if reinit == 0 {
-                    println!("STATUS:READY");
-                    std::io::stdout().flush()?;
-                }
+                println!("STATUS:READY");
+                std::io::stdout().flush()?;
+                ready_printed = true;
 
-                let mut consecutive_errors: usize = 0;
-
-                while remaining_iters > 0 {
-                    if STOP_REQUESTED.load(Ordering::SeqCst) {
-                        eprintln!("verify: stop requested via signal");
+                let deadline = std::time::Instant::now() + Duration::from_secs(28);
+                for attempt in 0..12 {
+                    if STOP_REQUESTED.load(Ordering::SeqCst)
+                        || std::time::Instant::now() >= deadline
+                    {
                         break;
                     }
-                    remaining_iters -= 1;
+                    let prog = if attempt == 0 {
+                        &prog_first
+                    } else {
+                        &prog_next
+                    };
+                    let mut opts = CaptureOpts::polled(
+                        synaptics_prometheus::capture::MatcherSubmode::PolledIdentify,
+                        true,
+                    );
+                    opts.force_rearm = attempt > 0;
+                    let step_deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    let stop_at = step_deadline.min(deadline);
 
-                    let outcome =
-                        match capture.capture(&program, CaptureOpts::stream(sync_frames), || {
-                            !STOP_REQUESTED.load(Ordering::SeqCst)
-                        }) {
-                            Ok(o) => {
-                                consecutive_errors = 0;
-                                o
-                            }
-                            Err(e) => {
-                                if STOP_REQUESTED.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                consecutive_errors += 1;
-                                eprintln!("transient frame error: {e}");
-                                if consecutive_errors >= CONSECUTIVE_ERRORS_BEFORE_REINIT
-                                    && reinit < MAX_VERIFY_REINITS
-                                {
-                                    eprintln!(
-                                        "verify: {consecutive_errors} consecutive frame errors; reinitializing sensor session"
-                                    );
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(50));
-                                continue;
-                            }
-                        };
-                    let mut sleep_idle = true;
-                    match outcome {
-                    CaptureOutcome::Stream(raw) => {
-                        if let Some(img) = reconstruct_sync_frame(&raw.bytes, layout, params) {
-                            let mut sum: u64 = 0;
-                            for &p in &img.pixels {
-                                sum += p as u64;
-                            }
-                            let _avg = sum as f64 / img.pixels.len() as f64;
-                            let mut min = 255u8;
-                            let mut max = 0u8;
-                            for &p in &img.pixels {
-                                if p < min {
-                                    min = p;
-                                }
-                                if p > max {
-                                    max = p;
-                                }
-                            }
-                            let diff = max as i32 - min as i32;
-
-                            if diff <= 175 {
-                                idle_streak = idle_streak.saturating_add(1);
-                                if debug_frames {
-                                    eprintln!("FRAME: diff={diff} (below threshold)");
-                                }
-                            }
-                            if diff > 175 {
-                                idle_streak = 0;
-                                sleep_idle = false;
-                                let cond = synaptics_prometheus::reconstruct::condition_onchip(
-                                    &img.pixels,
-                                    None,
-                                    img.width,
-                                    img.height,
-                                );
-                                let cond_img = ConditionedImage {
-                                    pixels: &cond.pixels,
-                                    width: img.width as u16,
-                                    height: img.height as u16,
-                                    stride: img.width as u16,
-                                };
-                                match backend.extract_template(cond_img) {
-                                    Ok(probe_blob) => match Template::from_blob(&probe_blob) {
-                                        Ok(probe) => {
-                                            let probe_min = probe.minutiae.len();
-                                            if probe_min < MIN_VERIFY_PROBE_MINUTIAE {
-                                                eprintln!(
-                                                    "VERIFY: skip sparse probe ({probe_min} < {MIN_VERIFY_PROBE_MINUTIAE} minutiae)"
-                                                );
-                                            } else {
-                                                let prepared_probe =
-                                                    PreparedProbe::from_template(&probe);
-                                                for (st, views) in &templates {
-                                                    let mut best: Option<(
-                                                        usize,
-                                                        MatchDiagnostics,
-                                                    )> = None;
-                                                    let mut strict_hit: Option<(
-                                                        usize,
-                                                        MatchDiagnostics,
-                                                    )> = None;
-                                                    for (vi, view) in views.iter().enumerate() {
-                                                        let d = diagnose_prepared_probe(
-                                                            &probe,
-                                                            &prepared_probe,
-                                                            view,
-                                                            QmMatchLevel::Level1,
-                                                            img.width as i32,
-                                                            img.height as i32,
-                                                        );
-                                                        // A strict match on *any* gallery view is
-                                                        // sufficient; do not require the highest
-                                                        // score to be the one with consensus.
-                                                        if is_strict_match(&d) {
-                                                            strict_hit = Some((vi, d));
-                                                            break;
-                                                        }
-                                                        if best
-                                                            .as_ref()
-                                                            .is_none_or(|(_, b)| d.score > b.score)
-                                                        {
-                                                            best = Some((vi, d));
-                                                        }
-                                                    }
-                                                    let Some((vi, d)) = strict_hit.or(best) else {
-                                                        continue;
-                                                    };
-                                                    // Strict gate: never score-only. Accept either
-                                                    // score+consensus or the validated one-touch
-                                                    // geometric route (valid compares + peak floor).
-                                                    // The 2026-11-13 false accept was score-only
-                                                    // (score 2469, consensus=false).
-                                                    let strict = is_strict_match(&d);
-                                                    let best_cmp = d
-                                                        .anchors
-                                                        .iter()
-                                                        .filter_map(|a| {
-                                                            a.compare_match_count.map(|mc| {
-                                                                (
-                                                                    mc,
-                                                                    a.compare_hamming_mean
-                                                                        .unwrap_or(-1),
-                                                                )
-                                                            })
-                                                        })
-                                                        .max();
-                                                    eprintln!(
-                                                        "VERIFY: diff={diff} probe_min={probe_min} view={vi} \
-                                                         anchors={} score={}/{} valid={} consensus={} peak={} cmp={:?} strict={}",
-                                                        d.anchor_count,
-                                                        d.score,
-                                                        d.threshold,
-                                                        d.valid_match,
-                                                        d.consensus.found,
-                                                        d.consensus.peak,
-                                                        best_cmp,
-                                                        strict
-                                                    );
-                                                    if strict {
-                                                        eprintln!(
-                                                            "VERIFY: one-touch strict match for {} (score={}, peak={}, valid={})",
-                                                            subtype_to_name(*st),
-                                                            d.score,
-                                                            d.consensus.peak,
-                                                            d.valid_match
-                                                        );
-                                                        matched_finger = Some(*st);
-                                                        break;
-                                                    }
-                                                }
-                                                if matched_finger.is_some() {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        Err(e) => eprintln!("PROBE_PARSE_ERROR: {e:?}"),
-                                    },
-                                    Err(e) => eprintln!("EXTRACT_ERROR: {e:?}"),
-                                }
+                    match capture.capture(prog, opts, || {
+                        !STOP_REQUESTED.load(Ordering::SeqCst)
+                            && std::time::Instant::now() < stop_at
+                    }) {
+                        Ok(CaptureOutcome::Polled(f)) => {
+                            let cond_raw = synaptics_prometheus::reconstruct::condition_onchip(
+                                &f.body,
+                                None,
+                                f.header.width as usize,
+                                f.header.height as usize,
+                            );
+                            if let Some(st) = match_conditioned_probe(
+                                &backend,
+                                &cond_raw.pixels,
+                                cond_raw.width as u16,
+                                cond_raw.height as u16,
+                                &templates,
+                                &format!("polled[{attempt}]"),
+                            ) {
+                                matched_finger = Some(st);
+                                break;
                             }
                         }
+                        Ok(CaptureOutcome::NoFrame { arm_status }) => {
+                            if arm_status != 0x0000 && arm_status != 0x0412 {
+                                eprintln!(
+                                    "verify: polled arm failed ({arm_status:#06x}); falling back to stream"
+                                );
+                                fallback_to_stream = true;
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("verify: polled error ({e}); falling back to stream");
+                            fallback_to_stream = true;
+                            break;
+                        }
                     }
-                    _ => {}
                 }
-                if sleep_idle {
-                    let delay_ms = idle_poll_delay_ms(idle_streak.max(1));
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                }
-                }
-
                 let _ = capture.finish();
-                if consecutive_errors >= CONSECUTIVE_ERRORS_BEFORE_REINIT
-                    && reinit < MAX_VERIFY_REINITS
-                    && !STOP_REQUESTED.load(Ordering::SeqCst)
-                {
-                    std::thread::sleep(Duration::from_millis(200));
+            }
+
+            if matched_finger.is_none() && fallback_to_stream && !STOP_REQUESTED.load(Ordering::SeqCst)
+            {
+                let sync_frames = 3;
+                let spec = CaptureMode::Stream.spec_with(&ArmOverrides {
+                    sync_frames: Some(sync_frames),
+                    ..Default::default()
+                });
+
+                // One touch is enough: accept the first strict frame from the current contact.
+                // Manual diagnostics: `SYNA_VERIFY_ITERS` lengthens the capture window and
+                // `SYNA_VERIFY_DEBUG` logs every frame's contrast (including sub-threshold frames).
+                let mut remaining_iters: usize = std::env::var("SYNA_VERIFY_ITERS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(300);
+                let debug_frames = std::env::var_os("SYNA_VERIFY_DEBUG").is_some();
+
+                // After suspend/resume the sensor can briefly emit `no app-data record in reply`
+                // on every frame until the USB session is re-bootstrapped. Reopen after 5 in a row.
+                const MAX_VERIFY_REINITS: usize = 3;
+                const CONSECUTIVE_ERRORS_BEFORE_REINIT: usize = 5;
+                let mut idle_streak: usize = 0;
+
+                for reinit in 0..=MAX_VERIFY_REINITS {
+                    if STOP_REQUESTED.load(Ordering::SeqCst)
+                        || matched_finger.is_some()
+                        || remaining_iters == 0
+                    {
+                        break;
+                    }
+
+                    let mut session = Session::open_nusb(certstore)?;
+                    let ctx = session.bootstrap_with(BootstrapOptions::default())?;
+                    let DeviceContext {
+                        cfg,
+                        factory_cal_values: fcv,
+                        vendor_cal,
+                        st8,
+                        st9,
+                        ..
+                    } = ctx;
+
+                    let mut capture =
+                        CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
+                    let (program, _) = capture.resolve(&spec).unwrap();
+                    let layout = cfg.sync_layout(sync_frames);
+                    let params =
+                        synaptics_prometheus::reconstruct::recon_params(cfg.prog.program).unwrap();
+
+                    if !ready_printed {
+                        println!("STATUS:READY");
+                        std::io::stdout().flush()?;
+                        ready_printed = true;
+                    }
+
+                    let mut consecutive_errors: usize = 0;
+
+                    while remaining_iters > 0 {
+                        if STOP_REQUESTED.load(Ordering::SeqCst) {
+                            eprintln!("verify: stop requested via signal");
+                            break;
+                        }
+                        remaining_iters -= 1;
+
+                        let outcome =
+                            match capture.capture(&program, CaptureOpts::stream(sync_frames), || {
+                                !STOP_REQUESTED.load(Ordering::SeqCst)
+                            }) {
+                                Ok(o) => {
+                                    consecutive_errors = 0;
+                                    o
+                                }
+                                Err(e) => {
+                                    if STOP_REQUESTED.load(Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    consecutive_errors += 1;
+                                    eprintln!("transient frame error: {e}");
+                                    if consecutive_errors >= CONSECUTIVE_ERRORS_BEFORE_REINIT
+                                        && reinit < MAX_VERIFY_REINITS
+                                    {
+                                        eprintln!(
+                                            "verify: {consecutive_errors} consecutive frame errors; reinitializing sensor session"
+                                        );
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                    continue;
+                                }
+                            };
+                        let mut sleep_idle = true;
+                        match outcome {
+                            CaptureOutcome::Stream(raw) => {
+                                if let Some(img) = reconstruct_sync_frame(&raw.bytes, layout, params)
+                                {
+                                    let mut min = 255u8;
+                                    let mut max = 0u8;
+                                    for &p in &img.pixels {
+                                        if p < min {
+                                            min = p;
+                                        }
+                                        if p > max {
+                                            max = p;
+                                        }
+                                    }
+                                    let diff = max as i32 - min as i32;
+
+                                    if diff <= 175 {
+                                        idle_streak = idle_streak.saturating_add(1);
+                                        if debug_frames {
+                                            eprintln!("FRAME: diff={diff} (below threshold)");
+                                        }
+                                    }
+                                    if diff > 175 {
+                                        idle_streak = 0;
+                                        sleep_idle = false;
+                                        let cond =
+                                            synaptics_prometheus::reconstruct::condition_onchip(
+                                                &img.pixels,
+                                                None,
+                                                img.width,
+                                                img.height,
+                                            );
+                                        if let Some(st) = match_conditioned_probe(
+                                            &backend,
+                                            &cond.pixels,
+                                            img.width as u16,
+                                            img.height as u16,
+                                            &templates,
+                                            &format!("stream diff={diff}"),
+                                        ) {
+                                            matched_finger = Some(st);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        if sleep_idle {
+                            let delay_ms = idle_poll_delay_ms(idle_streak.max(1));
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                    }
+
+                    let _ = capture.finish();
+                    if consecutive_errors >= CONSECUTIVE_ERRORS_BEFORE_REINIT
+                        && reinit < MAX_VERIFY_REINITS
+                        && !STOP_REQUESTED.load(Ordering::SeqCst)
+                    {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                 }
             }
 
