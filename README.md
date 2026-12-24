@@ -14,14 +14,15 @@ Fully functional biometric authentication (fingerprint enrollment, verification,
 
 ## 💻 Supported Hardware
 
-| Laptop Model | USB Device ID | Silicon Generation | Capture Mode | Linux Status |
+| Laptop Model | USB Device ID | Silicon Generation | Capture Mode (default / fallback) | Linux Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **MSI PS63 Modern** (8RC, 8RD, 8M) | `06cb:009b` | Die Type-2 (`0x2449`) | EP `0x82` Stream | **Working** ✅ |
-| **MSI Modern 14 / Modern 15** | `06cb:009b` | Die Type-2 (`0x2449`) | EP `0x82` Stream | **Working** ✅ |
-| **MSI Prestige 14 / Prestige 15** | `06cb:009b` | Die Type-2 (`0x2449`) | EP `0x82` Stream | **Working** ✅ |
-| **MSI Creator 15** | `06cb:009b` | Die Type-2 (`0x2449`) | EP `0x82` Stream | **Working** ✅ |
-| **MSI GS66 Stealth** (and variants) | `06cb:009b` | Die Type-2 (`0x2449`) | EP `0x82` Stream | **Working** ✅ |
-| *Other Synaptics `06cb:009b` laptops* | `06cb:009b` | Die Type-2 (`0x2449`) | EP `0x82` Stream | **Compatible** ✅ |
+| **MSI PS63 Modern** (8RC, 8RD, 8M) | `06cb:009b` | Die Type-2 (`0x2449`) | Polled `0x51` / EP `0x82` Stream | **Working** ✅ |
+| **MSI Modern 14 / Modern 15** | `06cb:009b` | Die Type-2 (`0x2449`) | Polled `0x51` / EP `0x82` Stream | **Working** ✅ |
+| **MSI Prestige 14 / Prestige 15** | `06cb:009b` | Die Type-2 (`0x2449`) | Polled `0x51` / EP `0x82` Stream | **Working** ✅ |
+| **MSI Prestige 15 A10SC** (`MS-16S3`) | `06cb:009b` | Die Type-2 (`0x2449`) | Polled `0x51` / EP `0x82` Stream | **Working** ✅ |
+| **MSI Creator 15** | `06cb:009b` | Die Type-2 (`0x2449`) | Polled `0x51` / EP `0x82` Stream | **Working** ✅ |
+| **MSI GS66 Stealth** (and variants) | `06cb:009b` | Die Type-2 (`0x2449`) | Polled `0x51` / EP `0x82` Stream | **Working** ✅ |
+| *Other Synaptics `06cb:009b` laptops* | `06cb:009b` | Die Type-2 (`0x2449`) | Polled `0x51` / EP `0x82` Stream | **Compatible** ✅ |
 
 ---
 
@@ -29,7 +30,7 @@ Fully functional biometric authentication (fingerprint enrollment, verification,
 
 The **Synaptics `06cb:009b`** fingerprint sensor is built into the glass touchpad of numerous MSI laptops. For over 5 years (since 2019), it was officially considered unsupported on Linux:
 1. **Match-on-Host (MoH):** The hardware does not match fingerprints internally; it delivers encrypted frame data over TLS, requiring host-side neural matching.
-2. **Die Type-2 Stream:** Unlike older ThinkPad sensors (`009a`, `0097`) that use polled `0x51` commands, `009b` uses a continuous **EP `0x82` frames-sync stream**. Attempting to send polled commands faults and resets the sensor.
+2. **Die Type-2 capture:** `009b` (Die Type-2, `0x2449`) uses Match-on-Host matching; legacy `python-validity`-style polled sequences faulted and reset it. The working paths are the vendor's sensor-gated **Polled `0x51` Identify** arm (default) and the **EP `0x82` frames-sync stream** (fallback, with adaptive host-side touch detection).
 3. **Upstream `libfprint`:** Marked the device as *"unlikely to ever be supported"*.
 
 ---
@@ -37,7 +38,7 @@ The **Synaptics `06cb:009b`** fingerprint sensor is built into the glass touchpa
 ## 💡 The Solution
 
 This project provides an autonomous, production-ready Linux driver stack:
-- **Core Engine (`syna-tool`):** High-performance Rust binary handling USB transport (`nusb`), TLS encryption, stream frame descrambling, capacitive column noise normalization (`condition_onchip`), and neural minutiae matching (QuantumMatcher).
+- **Core Engine (`syna-tool`):** High-performance Rust binary handling USB transport (`nusb`), TLS encryption, Polled `0x51` Identify frames and EP `0x82` stream reconstruction, capacitive column noise normalization (`condition_onchip`) with adaptive noise-floor calibration, and neural minutiae matching (QuantumMatcher).
 - **System D-Bus Daemon (`syna-fprintd`):** Drop-in replacement for `fprintd.service` implementing standard `net.reactivated.Fprint.Manager` and `net.reactivated.Fprint.Device` interfaces.
 - **Robust Hardware Recovery:** 3-second bounded timeouts for USB control commands, automatic fallback to electrical port reset on stalls, and graceful `SIGTERM`/`SIGINT` handling that disarms the sensor cleanly.
 - **System Integration:** Fully compatible with standard Linux utilities (`fprintd-enroll`, `fprintd-verify`, `fprintd-list`), `pam_fprintd.so` for `sudo`, Polkit, SDDM, and Hyprland/GNOME/KDE lock screens.
@@ -91,7 +92,7 @@ Once installed, standard Linux fingerprint commands work out of the box:
 ```bash
 fprintd-enroll -f left-index-finger
 ```
-Touch the touchpad sensor 8–10 times with slight shifts until it reports `enroll-completed`.
+Touch the touchpad sensor repeatedly with slight shifts (one accepted view per touch; the driver targets up to 16 views and stops once the fingerprint session completes) until it reports `enroll-completed`.
 
 #### 2. Verify your fingerprint:
 ```bash
