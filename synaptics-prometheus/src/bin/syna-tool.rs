@@ -301,8 +301,10 @@ enum PolledStep {
     /// The wait elapsed without a frame on a benign arm status; the caller may re-arm and
     /// wait again.
     NoFrame { arm_status: u16 },
-    /// The arm failed or the transport errored; the caller should stop using polled mode.
-    Failed(String),
+    /// The arm failed with a non-benign status; the caller should stop using polled mode.
+    ArmFailed { arm_status: u16 },
+    /// The transport errored; the caller should stop using polled mode.
+    TransportError(String),
 }
 
 /// Benign polled arm statuses: `0x0000` armed/ready, `0x0412` finger-settling. Any other
@@ -334,11 +336,11 @@ fn polled_step<T: Transport>(
             if polled_arm_status_benign(arm_status) {
                 PolledStep::NoFrame { arm_status }
             } else {
-                PolledStep::Failed(format!("polled arm failed ({arm_status:#06x})"))
+                PolledStep::ArmFailed { arm_status }
             }
         }
         Ok(_) => PolledStep::NoFrame { arm_status: 0x0000 },
-        Err(e) => PolledStep::Failed(format!("polled error ({e})")),
+        Err(e) => PolledStep::TransportError(format!("{e}")),
     }
 }
 
@@ -922,14 +924,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     match step {
                         PolledStep::Frame(f) => {
-                            if let ProbeDisposition::Fed { complete } = state.handle_raw_probe(
+                            match state.handle_raw_probe(
                                 &backend,
                                 &f.body,
                                 f.header.width as usize,
                                 f.header.height as usize,
                             ) {
-                                if complete {
-                                    break;
+                                ProbeDisposition::Fed { complete: true } => break,
+                                ProbeDisposition::Fed { complete: false } => {
+                                    // The next view needs a fresh touch: prompt like the stream
+                                    // path's lift-off event does.
+                                    emit_progress("enroll-remove-and-retry:0");
+                                }
+                                ProbeDisposition::Skipped => {
+                                    emit_progress("enroll-retry-scan:0");
                                 }
                             }
                         }
@@ -938,8 +946,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "ENROLL(polled[{attempt}]): no frame (arm_status={arm_status:#06x})"
                             );
                         }
-                        PolledStep::Failed(msg) => {
-                            eprintln!("enroll: {msg}; falling back to stream");
+                        PolledStep::ArmFailed { arm_status } => {
+                            eprintln!(
+                                "ENROLL(polled[{attempt}]): no frame (arm_status={arm_status:#06x})"
+                            );
+                            eprintln!(
+                                "enroll: polled arm failed ({arm_status:#06x}); falling back to stream"
+                            );
+                            run_stream = true;
+                            break;
+                        }
+                        PolledStep::TransportError(e) => {
+                            eprintln!("enroll: polled error ({e}); falling back to stream");
                             run_stream = true;
                             break;
                         }
@@ -1165,8 +1183,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "VERIFY(polled[{attempt}]): no frame (arm_status={arm_status:#06x})"
                             );
                         }
-                        PolledStep::Failed(msg) => {
-                            eprintln!("verify: {msg}; falling back to stream");
+                        PolledStep::ArmFailed { arm_status } => {
+                            eprintln!(
+                                "VERIFY(polled[{attempt}]): no frame (arm_status={arm_status:#06x})"
+                            );
+                            eprintln!(
+                                "verify: polled arm failed ({arm_status:#06x}); falling back to stream"
+                            );
+                            fallback_to_stream = true;
+                            break;
+                        }
+                        PolledStep::TransportError(e) => {
+                            eprintln!("verify: polled error ({e}); falling back to stream");
                             fallback_to_stream = true;
                             break;
                         }
