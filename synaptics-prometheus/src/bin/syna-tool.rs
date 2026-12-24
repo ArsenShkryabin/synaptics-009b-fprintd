@@ -2,14 +2,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use synaptics_biometric::{ConditionedImage, HostBiometricBackend};
-use synaptics_prometheus::capture::{CaptureOpts, CaptureOutcome, CaptureSession, SyncFrameLayout};
+use synaptics_biometric::{ConditionedImage, EnrollSession, HostBiometricBackend};
+use synaptics_prometheus::capture::{
+    CaptureOpts, CaptureOutcome, CaptureSession, PolledFrame, SyncFrameLayout,
+};
 use synaptics_prometheus::capture_prog::ArmOverrides;
 use synaptics_prometheus::capture_prog::capture_spec::{ArmProgram, CaptureMode};
 use synaptics_prometheus::reconstruct::{ReconParams, reconstruct_sync_frame};
 use synaptics_prometheus::session::{BootstrapOptions, DeviceContext, Session};
 use synaptics_prometheus::template_store::TemplateStore;
 use synaptics_prometheus::transport::Transport;
+use synaptics_prometheus::NusbTransport;
 use synaptics_prometheus_qm::matcher::{MatchDiagnostics, diagnose_prepared_probe};
 use synaptics_prometheus_qm::types::MatchLevel as QmMatchLevel;
 use synaptics_prometheus_qm::{EnrolledTemplate, PreparedProbe, PreparedView, QmBackend, Template};
@@ -22,6 +25,16 @@ extern "C" fn sig_handler(_: libc::c_int) {
 
 const TEMPLATE_DIR: &str = "/var/lib/fprint/synaptics";
 const CERTSTORE_PATH: &str = "/etc/synaptics/certstore.bin";
+
+/// Pairing material path: the installed certstore if present, else a local `certstore.bin`
+/// in the working directory (for development runs from the repo).
+fn certstore_path() -> &'static str {
+    if PathBuf::from(CERTSTORE_PATH).exists() {
+        CERTSTORE_PATH
+    } else {
+        "certstore.bin"
+    }
+}
 
 /// A probe with fewer minutiae than this is too sparse to identify a finger reliably.
 /// The 2026-11-13 false accept carried 61 anchors (so at least 61 probe minutiae); junk
@@ -229,8 +242,141 @@ fn calibrate_noise_floor<T: Transport>(
     None
 }
 
+/// One bootstrapped sensor session plus the context needed to arm captures. Both the
+/// enroll and verify paths open the sensor through this so bootstrap and calibration
+/// inputs are set up identically.
+struct SensorRig {
+    session: Session<NusbTransport>,
+    ctx: DeviceContext,
+}
+
+impl SensorRig {
+    fn open(certstore: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut session = Session::open_nusb(certstore)?;
+        let ctx = session.bootstrap_with(BootstrapOptions::default())?;
+        Ok(Self { session, ctx })
+    }
+
+    fn capture(&mut self) -> CaptureSession<'_, NusbTransport> {
+        CaptureSession::new(
+            &mut self.session,
+            self.ctx.cfg.clone(),
+            self.ctx.factory_cal_values.clone(),
+            self.ctx.vendor_cal.clone(),
+            self.ctx.st8,
+            self.ctx.st9,
+        )
+    }
+}
+
+/// Outcome of one polled `0x51` identify arm plus finger-gated frame read.
+enum PolledStep {
+    /// A finger-gated frame was read.
+    Frame(PolledFrame),
+    /// The wait elapsed without a frame on a benign arm status; the caller may re-arm and
+    /// wait again.
+    NoFrame { arm_status: u16 },
+    /// The arm failed or the transport errored; the caller should stop using polled mode.
+    Failed(String),
+}
+
+/// Benign polled arm statuses: `0x0000` armed/ready, `0x0412` finger-settling. Any other
+/// status is a hard arm failure.
+fn polled_arm_status_benign(arm_status: u16) -> bool {
+    arm_status == 0x0000 || arm_status == 0x0412
+}
+
+/// Arm the Identify program (unless the current arm is still valid and `force_rearm` is
+/// false) and wait up to `wait` for one finger-gated `0x51` frame.
+fn polled_step<T: Transport>(
+    capture: &mut CaptureSession<'_, T>,
+    program: &ArmProgram,
+    force_rearm: bool,
+    wait: Duration,
+) -> PolledStep {
+    let mut opts = CaptureOpts::polled(
+        synaptics_prometheus::capture::MatcherSubmode::PolledIdentify,
+        true,
+    );
+    opts.force_rearm = force_rearm;
+    let stop_at = std::time::Instant::now() + wait;
+    let result = capture.capture(program, opts, || {
+        !STOP_REQUESTED.load(Ordering::SeqCst) && std::time::Instant::now() < stop_at
+    });
+    match result {
+        Ok(CaptureOutcome::Polled(f)) => PolledStep::Frame(f),
+        Ok(CaptureOutcome::NoFrame { arm_status }) => {
+            if polled_arm_status_benign(arm_status) {
+                PolledStep::NoFrame { arm_status }
+            } else {
+                PolledStep::Failed(format!("polled arm failed ({arm_status:#06x})"))
+            }
+        }
+        Ok(_) => PolledStep::NoFrame { arm_status: 0x0000 },
+        Err(e) => PolledStep::Failed(format!("polled error ({e})")),
+    }
+}
+
+/// A conditioned frame plus the probe template extracted from it.
+struct ExtractedProbe {
+    template: Template,
+    /// On-chip conditioned pixels; enrollment also feeds these to `add_sample`.
+    conditioned: Vec<u8>,
+}
+
+fn conditioned_image(pixels: &[u8], width: usize, height: usize) -> ConditionedImage<'_> {
+    ConditionedImage {
+        pixels,
+        width: width as u16,
+        height: height as u16,
+        stride: width as u16,
+    }
+}
+
+/// Run the on-chip conditioning pass over raw sensor pixels and extract the matcher's
+/// probe template. Logs extraction/parse failures and returns `None` (caller skips frame).
+fn condition_and_extract_probe(
+    backend: &QmBackend,
+    raw_pixels: &[u8],
+    width: usize,
+    height: usize,
+) -> Option<ExtractedProbe> {
+    let cond = synaptics_prometheus::reconstruct::condition_onchip(raw_pixels, None, width, height);
+    let blob = match backend.extract_template(conditioned_image(&cond.pixels, width, height)) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("EXTRACT_ERROR: {e:?}");
+            return None;
+        }
+    };
+    let template = match Template::from_blob(&blob) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("PROBE_PARSE_ERROR: {e:?}");
+            return None;
+        }
+    };
+    Some(ExtractedProbe {
+        template,
+        conditioned: cond.pixels,
+    })
+}
+
+/// Emit a `PROGRESS:` line the daemon forwards as an fprintd EnrollStatus signal.
+fn emit_progress(event: &str) {
+    println!("PROGRESS:{event}");
+    let _ = std::io::stdout().flush();
+}
+
 /// Minimum number of strong views a freshly enrolled template must retain.
 const MIN_ENROLL_VIEWS: usize = 4;
+/// Views accepted before an enrollment is finalized at all (the session's own completion
+/// may end the capture loop sooner).
+const MIN_ENROLL_ACCEPT_VIEWS: usize = 8;
+/// Enrollment view target (each accepted touch adds one view).
+const TARGET_VIEWS: usize = 16;
+/// Overall wall-clock budget for polled-mode enrollment before giving up.
+const POLLED_ENROLL_BUDGET: Duration = Duration::from_secs(120);
 
 /// Minimum geometric agreement required for an enrollment sample against any already-accepted
 /// view of the same finger. Rejects accidental touches from a different finger without blocking
@@ -270,42 +416,136 @@ fn enroll_sample_matches_gallery(
     (false, best_peak)
 }
 
-/// Extract a probe template from conditioned pixels and match it against enrolled views
-/// under the strict geometric gate.
-fn match_conditioned_probe(
+/// Outcome of feeding one raw frame into [`EnrollState::handle_raw_probe`].
+enum ProbeDisposition {
+    /// Frame was unusable (too sparse or extraction failed); caller keeps waiting.
+    Skipped,
+    /// Frame was dense enough and fed into the enrollment session.
+    Fed { complete: bool },
+}
+
+/// Shared enrollment state: the biometric session, the accepted-view gallery used to
+/// reject mismatched fingers, and the target view count. Both the polled and stream
+/// capture loops feed it through [`Self::handle_raw_probe`].
+struct EnrollState {
+    session: Box<dyn EnrollSession>,
+    accepted_views: usize,
+    accepted_templates: Vec<PreparedView>,
+    target_views: usize,
+}
+
+impl EnrollState {
+    fn new(backend: &QmBackend, target_views: usize) -> Self {
+        Self {
+            session: backend.new_enrollment(),
+            accepted_views: 0,
+            accepted_templates: Vec::new(),
+            target_views,
+        }
+    }
+
+    fn accepted_views(&self) -> usize {
+        self.accepted_views
+    }
+
+    fn is_complete(&self) -> bool {
+        self.accepted_views >= self.target_views || self.session.is_complete()
+    }
+
+    fn finalize(self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        Ok(self.session.finalize()?)
+    }
+
+    /// Condition a raw frame, extract its probe template, and drive the enrollment. Emits
+    /// the user-facing `PROGRESS:` lines the daemon forwards as EnrollStatus signals.
+    fn handle_raw_probe(
+        &mut self,
+        backend: &QmBackend,
+        raw_pixels: &[u8],
+        width: usize,
+        height: usize,
+    ) -> ProbeDisposition {
+        let Some(ExtractedProbe {
+            template: probe,
+            conditioned,
+        }) = condition_and_extract_probe(backend, raw_pixels, width, height)
+        else {
+            return ProbeDisposition::Skipped;
+        };
+        if probe.minutiae.len() < MIN_VERIFY_VIEW_MINUTIAE {
+            // Finger may still be settling on the sensor; wait for a denser frame.
+            return ProbeDisposition::Skipped;
+        }
+
+        let (same_finger, match_peak) = enroll_sample_matches_gallery(
+            &probe,
+            &self.accepted_templates,
+            width as i32,
+            height as i32,
+        );
+        if !same_finger {
+            eprintln!(
+                "ENROLL: rejecting mismatched finger (minutiae={}, max_peak={match_peak})",
+                probe.minutiae.len()
+            );
+            emit_progress("enroll-retry-scan:0");
+            return ProbeDisposition::Fed { complete: false };
+        }
+
+        match self
+            .session
+            .add_sample(conditioned_image(&conditioned, width, height))
+        {
+            Ok(prog) => {
+                if prog.accepted {
+                    self.accepted_views = prog.views;
+                    self.accepted_templates
+                        .push(PreparedView::from_template(probe.clone()));
+                    eprintln!(
+                        "ENROLL: accepted view {}/{} (peak={match_peak})",
+                        self.accepted_views, self.target_views
+                    );
+                    let pct = ((self.accepted_views * 100) / self.target_views).min(100);
+                    emit_progress(&format!("enroll-stage-passed:{pct}"));
+                } else if prog.redundant {
+                    emit_progress("enroll-duplicate:0");
+                } else {
+                    emit_progress("enroll-retry-scan:0");
+                }
+                ProbeDisposition::Fed {
+                    complete: self.is_complete(),
+                }
+            }
+            Err(e) => {
+                eprintln!("enroll sample error: {e}");
+                emit_progress("enroll-retry-scan:0");
+                ProbeDisposition::Fed { complete: false }
+            }
+        }
+    }
+}
+
+/// Extract a probe template from raw pixels and match it against enrolled views under
+/// the strict geometric gate.
+fn match_raw_probe(
     backend: &QmBackend,
-    pixels: &[u8],
-    w: u16,
-    h: u16,
+    raw_pixels: &[u8],
+    width: usize,
+    height: usize,
     templates: &[(u8, Vec<PreparedView>)],
     tag: &str,
 ) -> Option<u8> {
-    let cond_img = ConditionedImage {
-        pixels,
-        width: w,
-        height: h,
-        stride: w,
-    };
-    let probe_blob = match backend.extract_template(cond_img) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("EXTRACT_ERROR: {e:?}");
-            return None;
-        }
-    };
-    let probe = match Template::from_blob(&probe_blob) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("PROBE_PARSE_ERROR: {e:?}");
-            return None;
-        }
-    };
+    let ExtractedProbe {
+        template: probe, ..
+    } = condition_and_extract_probe(backend, raw_pixels, width, height)?;
     let probe_min = probe.minutiae.len();
     if probe_min < MIN_VERIFY_PROBE_MINUTIAE {
         eprintln!("VERIFY: skip sparse probe ({probe_min} < {MIN_VERIFY_PROBE_MINUTIAE} minutiae)");
         return None;
     }
     let prepared_probe = PreparedProbe::from_template(&probe);
+    let w = width as i32;
+    let h = height as i32;
     for (st, views) in templates {
         let mut best: Option<(usize, MatchDiagnostics)> = None;
         for (vi, view) in views.iter().enumerate() {
@@ -314,8 +554,8 @@ fn match_conditioned_probe(
                 &prepared_probe,
                 view,
                 QmMatchLevel::Level1,
-                w as i32,
-                h as i32,
+                w,
+                h,
             );
             if is_strict_match(&d) {
                 best = Some((vi, d));
@@ -616,203 +856,186 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let finger_name = &args[3];
             let subtype = name_to_subtype(finger_name).ok_or("Invalid finger name")?;
 
-            let certstore = if PathBuf::from(CERTSTORE_PATH).exists() {
-                CERTSTORE_PATH
-            } else {
-                "certstore.bin"
-            };
-
-            let mut session = Session::open_nusb(certstore)?;
-            let ctx = session.bootstrap_with(BootstrapOptions::default())?;
-            let DeviceContext {
-                cfg,
-                factory_cal_values: fcv,
-                vendor_cal,
-                st8,
-                st9,
-                ..
-            } = ctx;
-
-            let sync_frames = 3;
-            let spec = CaptureMode::Stream.spec_with(&ArmOverrides {
-                sync_frames: Some(sync_frames),
-                ..Default::default()
-            });
-
-            let mut capture =
-                CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
-            let (program, _) = capture.resolve(&spec).unwrap();
-
-            let layout = cfg.sync_layout(sync_frames);
-            let params = synaptics_prometheus::reconstruct::recon_params(cfg.prog.program).unwrap();
-
+            let certstore = certstore_path();
             let backend = QmBackend::new();
-            let mut enroll = backend.new_enrollment();
+            let mut state = EnrollState::new(&backend, TARGET_VIEWS);
 
-            // Measure this sensor's idle noise floor before waiting for touches so the
-            // detection thresholds fit this unit (idle variance differs ~10x across
-            // 06cb:009b units). Calibration happens before STATUS:READY, so the UI does
-            // not prompt for a touch yet — keep the sensor clear for ~2 seconds.
-            let noise = calibrate_noise_floor(&mut capture, &program, layout, params, sync_frames);
-            let (finger_down_var, finger_up_var) = match &noise {
-                Some(f) => (f.finger_down_variance(), f.finger_up_variance()),
-                None => (LEGACY_FINGER_DOWN_VARIANCE, LEGACY_FINGER_UP_VARIANCE),
-            };
-            if let Some(f) = &noise {
-                eprintln!(
-                    "ENROLL: noise floor var_med={:.1} sigma={:.1} range_med={:.1} sigma={:.1} -> finger_down={:.1} finger_up={:.1}",
-                    f.variance_median,
-                    f.variance_sigma,
-                    f.range_median,
-                    f.range_sigma,
-                    finger_down_var,
-                    finger_up_var
-                );
-            } else {
-                eprintln!("ENROLL: noise calibration failed; using legacy thresholds");
+            // Polled identify is the sensor-gated vendor path (same as verify): one frame
+            // per touch, no host-side noise thresholds. `SYNA_ENROLL_STREAM=1` forces the
+            // stream path; an arm failure falls back to it too.
+            let force_stream = std::env::var_os("SYNA_ENROLL_STREAM").is_some();
+            let mut run_stream = force_stream;
+            let mut ready_printed = false;
+
+            if !force_stream {
+                let mut rig = SensorRig::open(certstore)?;
+                let mut capture = rig.capture();
+                let spec = CaptureMode::Identify.canonical();
+                let (program, _) = capture.resolve(&spec).unwrap();
+
+                println!("STATUS:READY");
+                std::io::stdout().flush()?;
+                ready_printed = true;
+
+                let deadline = std::time::Instant::now() + POLLED_ENROLL_BUDGET;
+                let mut attempt = 0usize;
+                while !state.is_complete() && !STOP_REQUESTED.load(Ordering::SeqCst) {
+                    let remaining =
+                        deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        eprintln!(
+                            "ENROLL: polled deadline reached ({} views accepted)",
+                            state.accepted_views()
+                        );
+                        break;
+                    }
+                    let step = polled_step(
+                        &mut capture,
+                        &program,
+                        attempt > 0,
+                        remaining.min(Duration::from_secs(10)),
+                    );
+                    match step {
+                        PolledStep::Frame(f) => {
+                            if let ProbeDisposition::Fed { complete } = state.handle_raw_probe(
+                                &backend,
+                                &f.body,
+                                f.header.width as usize,
+                                f.header.height as usize,
+                            ) {
+                                if complete {
+                                    break;
+                                }
+                            }
+                        }
+                        PolledStep::NoFrame { arm_status } => {
+                            eprintln!(
+                                "ENROLL(polled[{attempt}]): no frame (arm_status={arm_status:#06x})"
+                            );
+                        }
+                        PolledStep::Failed(msg) => {
+                            eprintln!("enroll: {msg}; falling back to stream");
+                            run_stream = true;
+                            break;
+                        }
+                    }
+                    attempt += 1;
+                }
+                let _ = capture.finish();
             }
 
-            println!("STATUS:READY");
-            std::io::stdout().flush()?;
+            if run_stream && !state.is_complete() && !STOP_REQUESTED.load(Ordering::SeqCst) {
+                let sync_frames = 3;
+                let spec = CaptureMode::Stream.spec_with(&ArmOverrides {
+                    sync_frames: Some(sync_frames),
+                    ..Default::default()
+                });
 
-            let mut accepted_views = 0;
-            const TARGET_VIEWS: usize = 16;
-            let mut accepted_templates: Vec<PreparedView> = Vec::new();
-            let mut finger_down = false;
-            let noise_debug = std::env::var_os("SYNA_NOISE_DEBUG").is_some();
-            let mut frame_count: u32 = 0;
+                let mut rig = SensorRig::open(certstore)?;
+                let layout = rig.ctx.cfg.sync_layout(sync_frames);
+                let params =
+                    synaptics_prometheus::reconstruct::recon_params(rig.ctx.cfg.prog.program)
+                        .unwrap();
+                let mut capture = rig.capture();
+                let (program, _) = capture.resolve(&spec).unwrap();
 
-            for _ in 0..1200 {
-                if STOP_REQUESTED.load(Ordering::SeqCst) {
-                    eprintln!("enroll: stop requested via signal");
-                    break;
+                // Measure this sensor's idle noise floor before waiting for touches so the
+                // detection thresholds fit this unit (idle variance differs ~10x across
+                // 06cb:009b units). Calibration happens before the first read, so the user
+                // should keep the sensor clear for ~2 seconds.
+                let noise =
+                    calibrate_noise_floor(&mut capture, &program, layout, params, sync_frames);
+                let (finger_down_var, finger_up_var) = match &noise {
+                    Some(f) => (f.finger_down_variance(), f.finger_up_variance()),
+                    None => (LEGACY_FINGER_DOWN_VARIANCE, LEGACY_FINGER_UP_VARIANCE),
+                };
+                if let Some(f) = &noise {
+                    eprintln!(
+                        "ENROLL: noise floor var_med={:.1} sigma={:.1} range_med={:.1} sigma={:.1} -> finger_down={:.1} finger_up={:.1}",
+                        f.variance_median,
+                        f.variance_sigma,
+                        f.range_median,
+                        f.range_sigma,
+                        finger_down_var,
+                        finger_up_var
+                    );
+                } else {
+                    eprintln!("ENROLL: noise calibration failed; using legacy thresholds");
                 }
-                let outcome =
-                    match capture.capture(&program, CaptureOpts::stream(sync_frames), || {
-                        !STOP_REQUESTED.load(Ordering::SeqCst)
-                    }) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            if STOP_REQUESTED.load(Ordering::SeqCst) {
-                                break;
-                            }
-                            eprintln!("transient frame error: {e}");
-                            std::thread::sleep(Duration::from_millis(50));
-                            continue;
-                        }
-                    };
-                match outcome {
-                    CaptureOutcome::Stream(raw) => {
-                        if let Some(img) = reconstruct_sync_frame(&raw.bytes, layout, params) {
-                            let px = &img.pixels;
-                            let sum: u64 = px.iter().map(|&p| p as u64).sum();
-                            let mean = sum as f64 / px.len() as f64;
-                            let var = px.iter().map(|&p| (p as f64 - mean).powi(2)).sum::<f64>()
-                                / px.len() as f64;
 
-                            frame_count += 1;
-                            if noise_debug {
-                                let (lo, hi) = px
-                                    .iter()
-                                    .fold((255u8, 0u8), |(lo, hi), &p| (lo.min(p), hi.max(p)));
-                                eprintln!(
-                                    "FRAME: n={frame_count} var={var:.1} range={} (down={finger_down_var:.1})",
-                                    hi - lo
-                                );
-                            }
+                if !ready_printed {
+                    println!("STATUS:READY");
+                    std::io::stdout().flush()?;
+                }
 
-                            if var >= finger_down_var && !finger_down {
-                                let cond = synaptics_prometheus::reconstruct::condition_onchip(
-                                    px, None, img.width, img.height,
-                                );
-                                let cond_img = ConditionedImage {
-                                    pixels: &cond.pixels,
-                                    width: img.width as u16,
-                                    height: img.height as u16,
-                                    stride: img.width as u16,
-                                };
-                                let probe = match backend.extract_template(cond_img) {
-                                    Ok(blob) => match Template::from_blob(&blob) {
-                                        Ok(t) => t,
-                                        Err(e) => {
-                                            eprintln!("enroll: probe parse error: {e:?}");
-                                            continue;
-                                        }
-                                    },
-                                    Err(e) => {
-                                        eprintln!("enroll: extract error: {e}");
-                                        continue;
-                                    }
-                                };
-                                if probe.minutiae.len() < MIN_VERIFY_VIEW_MINUTIAE {
-                                    // Finger may still be settling on the sensor; wait for a denser frame.
-                                    continue;
+                let mut finger_down = false;
+                let noise_debug = std::env::var_os("SYNA_NOISE_DEBUG").is_some();
+                let mut frame_count: u32 = 0;
+
+                for _ in 0..1200 {
+                    if STOP_REQUESTED.load(Ordering::SeqCst) {
+                        eprintln!("enroll: stop requested via signal");
+                        break;
+                    }
+                    let outcome =
+                        match capture.capture(&program, CaptureOpts::stream(sync_frames), || {
+                            !STOP_REQUESTED.load(Ordering::SeqCst)
+                        }) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                                    break;
                                 }
-                                finger_down = true;
+                                eprintln!("transient frame error: {e}");
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        };
+                    match outcome {
+                        CaptureOutcome::Stream(raw) => {
+                            if let Some(img) = reconstruct_sync_frame(&raw.bytes, layout, params) {
+                                let px = &img.pixels;
+                                let sum: u64 = px.iter().map(|&p| p as u64).sum();
+                                let mean = sum as f64 / px.len() as f64;
+                                let var = px.iter().map(|&p| (p as f64 - mean).powi(2)).sum::<f64>()
+                                    / px.len() as f64;
 
-                                let (same_finger, match_peak) = enroll_sample_matches_gallery(
-                                    &probe,
-                                    &accepted_templates,
-                                    img.width as i32,
-                                    img.height as i32,
-                                );
-                                if !same_finger {
+                                frame_count += 1;
+                                if noise_debug {
+                                    let (lo, hi) = px
+                                        .iter()
+                                        .fold((255u8, 0u8), |(lo, hi), &p| (lo.min(p), hi.max(p)));
                                     eprintln!(
-                                        "ENROLL: rejecting mismatched finger (minutiae={}, max_peak={match_peak})",
-                                        probe.minutiae.len()
+                                        "FRAME: n={frame_count} var={var:.1} range={} (down={finger_down_var:.1})",
+                                        hi - lo
                                     );
-                                    println!("PROGRESS:enroll-retry-scan:0");
-                                    std::io::stdout().flush()?;
-                                    continue;
                                 }
 
-                                match enroll.add_sample(cond_img) {
-                                    Ok(prog) => {
-                                        if prog.accepted {
-                                            accepted_views = prog.views;
-                                            accepted_templates
-                                                .push(PreparedView::from_template(probe));
-                                            eprintln!(
-                                                "ENROLL: accepted view {accepted_views}/{TARGET_VIEWS} (peak={match_peak})"
-                                            );
-                                            let pct =
-                                                ((accepted_views * 100) / TARGET_VIEWS).min(100);
-                                            println!("PROGRESS:enroll-stage-passed:{pct}");
-                                            std::io::stdout().flush()?;
-                                        } else if prog.redundant {
-                                            println!("PROGRESS:enroll-duplicate:0");
-                                            std::io::stdout().flush()?;
-                                        } else {
-                                            println!("PROGRESS:enroll-retry-scan:0");
-                                            std::io::stdout().flush()?;
-                                        }
-
-                                        if accepted_views >= TARGET_VIEWS || enroll.is_complete() {
+                                if var >= finger_down_var && !finger_down {
+                                    if let ProbeDisposition::Fed { complete } =
+                                        state.handle_raw_probe(&backend, px, img.width, img.height)
+                                    {
+                                        finger_down = true;
+                                        if complete {
                                             break;
                                         }
                                     }
-                                    Err(e) => {
-                                        eprintln!("enroll sample error: {e}");
-                                        println!("PROGRESS:enroll-retry-scan:0");
-                                        std::io::stdout().flush()?;
-                                    }
+                                } else if var <= finger_up_var && finger_down {
+                                    finger_down = false;
+                                    emit_progress("enroll-remove-and-retry:0");
                                 }
-                            } else if var <= finger_up_var && finger_down {
-                                finger_down = false;
-                                println!("PROGRESS:enroll-remove-and-retry:0");
-                                std::io::stdout().flush()?;
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    std::thread::sleep(Duration::from_millis(80));
                 }
-                std::thread::sleep(Duration::from_millis(80));
+
+                let _ = capture.finish();
             }
 
-            let _ = capture.finish();
-
-            if accepted_views >= 8 || enroll.is_complete() {
-                let blob = enroll.finalize()?;
+            if state.accepted_views() >= MIN_ENROLL_ACCEPT_VIEWS || state.is_complete() {
+                let blob = state.finalize()?;
                 let blob = match filter_enrollment_blob(&blob) {
                     Ok(b) => b,
                     Err(e) => {
@@ -867,11 +1090,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(2);
             }
 
-            let certstore = if PathBuf::from(CERTSTORE_PATH).exists() {
-                CERTSTORE_PATH
-            } else {
-                "certstore.bin"
-            };
+            let certstore = certstore_path();
 
             let backend = QmBackend::new();
             let mut matched_finger = None;
@@ -881,21 +1100,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Primary path: Windows-style Polled 0x51 (EP-0x83 finger wait -> 144x56 frame).
             if !force_stream {
-                let mut session = Session::open_nusb(certstore)?;
-                let ctx = session.bootstrap_with(BootstrapOptions::default())?;
-                let DeviceContext {
-                    cfg,
-                    factory_cal_values: fcv,
-                    vendor_cal,
-                    st8,
-                    st9,
-                    ..
-                } = ctx;
-
-                let mut capture =
-                    CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
+                let mut rig = SensorRig::open(certstore)?;
+                let mut capture = rig.capture();
                 let spec = CaptureMode::Identify.canonical();
-                let (prog, _) = capture.resolve(&spec).unwrap();
+                let (program, _) = capture.resolve(&spec).unwrap();
 
                 println!("STATUS:READY");
                 std::io::stdout().flush()?;
@@ -903,35 +1111,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let deadline = std::time::Instant::now() + Duration::from_secs(28);
                 for attempt in 0..12 {
-                    if STOP_REQUESTED.load(Ordering::SeqCst)
-                        || std::time::Instant::now() >= deadline
-                    {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if STOP_REQUESTED.load(Ordering::SeqCst) || remaining.is_zero() {
                         break;
                     }
-                    let mut opts = CaptureOpts::polled(
-                        synaptics_prometheus::capture::MatcherSubmode::PolledIdentify,
-                        true,
+                    let step = polled_step(
+                        &mut capture,
+                        &program,
+                        attempt > 0,
+                        remaining.min(Duration::from_secs(10)),
                     );
-                    opts.force_rearm = attempt > 0;
-                    let step_deadline = std::time::Instant::now() + Duration::from_secs(10);
-                    let stop_at = step_deadline.min(deadline);
-
-                    match capture.capture(&prog, opts, || {
-                        !STOP_REQUESTED.load(Ordering::SeqCst)
-                            && std::time::Instant::now() < stop_at
-                    }) {
-                        Ok(CaptureOutcome::Polled(f)) => {
-                            let cond_raw = synaptics_prometheus::reconstruct::condition_onchip(
+                    match step {
+                        PolledStep::Frame(f) => {
+                            if let Some(st) = match_raw_probe(
+                                &backend,
                                 &f.body,
-                                None,
                                 f.header.width as usize,
                                 f.header.height as usize,
-                            );
-                            if let Some(st) = match_conditioned_probe(
-                                &backend,
-                                &cond_raw.pixels,
-                                cond_raw.width as u16,
-                                cond_raw.height as u16,
                                 &templates,
                                 &format!("polled[{attempt}]"),
                             ) {
@@ -939,21 +1135,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 break;
                             }
                         }
-                        Ok(CaptureOutcome::NoFrame { arm_status }) => {
+                        PolledStep::NoFrame { arm_status } => {
                             eprintln!(
                                 "VERIFY(polled[{attempt}]): no frame (arm_status={arm_status:#06x})"
                             );
-                            if arm_status != 0x0000 && arm_status != 0x0412 {
-                                eprintln!(
-                                    "verify: polled arm failed ({arm_status:#06x}); falling back to stream"
-                                );
-                                fallback_to_stream = true;
-                                break;
-                            }
                         }
-                        Ok(_) => {}
-                        Err(e) => {
-                            eprintln!("verify: polled error ({e}); falling back to stream");
+                        PolledStep::Failed(msg) => {
+                            eprintln!("verify: {msg}; falling back to stream");
                             fallback_to_stream = true;
                             break;
                         }
@@ -995,23 +1183,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
 
-                    let mut session = Session::open_nusb(certstore)?;
-                    let ctx = session.bootstrap_with(BootstrapOptions::default())?;
-                    let DeviceContext {
-                        cfg,
-                        factory_cal_values: fcv,
-                        vendor_cal,
-                        st8,
-                        st9,
-                        ..
-                    } = ctx;
-
-                    let mut capture =
-                        CaptureSession::new(&mut session, cfg.clone(), fcv, vendor_cal, st8, st9);
-                    let (program, _) = capture.resolve(&spec).unwrap();
-                    let layout = cfg.sync_layout(sync_frames);
+                    let mut rig = SensorRig::open(certstore)?;
+                    let layout = rig.ctx.cfg.sync_layout(sync_frames);
                     let params =
-                        synaptics_prometheus::reconstruct::recon_params(cfg.prog.program).unwrap();
+                        synaptics_prometheus::reconstruct::recon_params(rig.ctx.cfg.prog.program)
+                            .unwrap();
+                    let mut capture = rig.capture();
+                    let (program, _) = capture.resolve(&spec).unwrap();
 
                     if range_threshold.is_none() {
                         range_threshold = calibrate_noise_floor(
@@ -1103,18 +1281,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if (diff as f64) > range_threshold {
                                         idle_streak = 0;
                                         sleep_idle = false;
-                                        let cond =
-                                            synaptics_prometheus::reconstruct::condition_onchip(
-                                                &img.pixels,
-                                                None,
-                                                img.width,
-                                                img.height,
-                                            );
-                                        if let Some(st) = match_conditioned_probe(
+                                        if let Some(st) = match_raw_probe(
                                             &backend,
-                                            &cond.pixels,
-                                            img.width as u16,
-                                            img.height as u16,
+                                            &img.pixels,
+                                            img.width,
+                                            img.height,
                                             &templates,
                                             &format!("stream diff={diff}"),
                                         ) {
@@ -1200,6 +1371,14 @@ mod tests {
         assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
         assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), 2.5);
         assert_eq!(median(&mut []), 0.0);
+    }
+
+    #[test]
+    fn polled_arm_status_benign_only_accepts_ready_and_settling() {
+        assert!(polled_arm_status_benign(0x0000));
+        assert!(polled_arm_status_benign(0x0412));
+        assert!(!polled_arm_status_benign(789)); // 0x0315, the hard arm failure seen live
+        assert!(!polled_arm_status_benign(0xffff));
     }
 
     #[test]
