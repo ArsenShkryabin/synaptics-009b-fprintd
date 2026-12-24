@@ -126,6 +126,12 @@ const NOISE_CALIBRATION_FRAMES: usize = 16;
 /// Leading frames discarded before sampling (sensor settling after arming).
 const NOISE_CALIBRATION_WARMUP: usize = 4;
 
+/// Maximum plausible median range (max minus min pixel) for a clear sensor. Finger
+/// frames sit above this (~160-200 on tested units) while idle is far lower (quiet unit
+/// ~67; the noisy unit's pre-calibration touch threshold was 175). A uniformly high
+/// calibration window is a held finger, which the bimodal check alone cannot see.
+const NOISE_MAX_IDLE_RANGE: f64 = 150.0;
+
 /// Legacy fixed thresholds from the pre-calibration code. Used only as a fallback when the
 /// idle noise-floor calibration fails to produce a stable baseline.
 const LEGACY_FINGER_DOWN_VARIANCE: f64 = 1800.0;
@@ -163,6 +169,9 @@ impl NoiseFloor {
         }
         let variance_median = median(&mut variances);
         let range_median = median(&mut ranges);
+        if range_median > NOISE_MAX_IDLE_RANGE {
+            return None;
+        }
         // A finger (or other disturbance) during calibration makes the sample set bimodal:
         // the median sits well above the quietest frames. Reject so the caller retries.
         let variance_min = variances.iter().copied().fold(f64::INFINITY, f64::min);
@@ -210,8 +219,14 @@ fn calibrate_noise_floor<T: Transport>(
     layout: SyncFrameLayout,
     params: ReconParams,
     sync_frames: u32,
+    mut on_unstable: impl FnMut(),
 ) -> Option<NoiseFloor> {
     for round in 0..3 {
+        if round == 0 {
+            eprintln!(
+                "CALIBRATE: sampling {NOISE_CALIBRATION_FRAMES} idle frames (keep the sensor clear)..."
+            );
+        }
         let mut variances = Vec::with_capacity(NOISE_CALIBRATION_FRAMES);
         let mut ranges = Vec::with_capacity(NOISE_CALIBRATION_FRAMES);
         let mut attempts = 0usize;
@@ -249,6 +264,13 @@ fn calibrate_noise_floor<T: Transport>(
                         .fold((255u8, 0u8), |(lo, hi), &p| (lo.min(p), hi.max(p)));
                     variances.push(var);
                     ranges.push((hi - lo) as f64);
+                    if variances.len() % 4 == 0 && variances.len() < NOISE_CALIBRATION_FRAMES {
+                        eprintln!(
+                            "CALIBRATE: {}/{} idle frames",
+                            variances.len(),
+                            NOISE_CALIBRATION_FRAMES
+                        );
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(60));
@@ -258,8 +280,9 @@ fn calibrate_noise_floor<T: Transport>(
             Some(floor) => return Some(floor),
             None => {
                 eprintln!(
-                    "noise calibration round {round}: unstable sample (keep the sensor clear); retrying"
+                    "CALIBRATE: round {round} unstable sample (keep the sensor clear); retrying"
                 );
+                on_unstable();
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -986,8 +1009,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // detection thresholds fit this unit (idle variance differs ~10x across
                 // 06cb:009b units). Calibration happens before the first read, so the user
                 // should keep the sensor clear for ~2 seconds.
-                let noise =
-                    calibrate_noise_floor(&mut capture, &program, layout, params, sync_frames);
+                if ready_printed {
+                    // A polled attempt already prompted for a touch; ask the user to clear
+                    // the sensor before sampling the idle noise floor.
+                    emit_progress("enroll-remove-and-retry:0");
+                }
+                let noise = calibrate_noise_floor(
+                    &mut capture,
+                    &program,
+                    layout,
+                    params,
+                    sync_frames,
+                    || emit_progress("enroll-remove-and-retry:0"),
+                );
                 let (finger_down_var, finger_up_var) = match &noise {
                     Some(f) => (f.finger_down_variance(), f.finger_up_variance()),
                     None => (LEGACY_FINGER_DOWN_VARIANCE, LEGACY_FINGER_UP_VARIANCE),
@@ -1245,12 +1279,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let (program, _) = capture.resolve(&spec).unwrap();
 
                     if range_threshold.is_none() {
+                        if ready_printed {
+                            // The polled path already prompted for a touch: ask the user to
+                            // clear the sensor before sampling the idle noise floor.
+                            emit_progress("verify-remove-and-retry");
+                        }
                         range_threshold = calibrate_noise_floor(
                             &mut capture,
                             &program,
                             layout,
                             params,
                             sync_frames,
+                            || emit_progress("verify-remove-and-retry"),
                         )
                         .map(|f| {
                             eprintln!(
@@ -1461,8 +1501,8 @@ mod tests {
                 1370.0, 1400.0, 1230.0, 1380.0, 1410.0, 1250.0,
             ],
             vec![
-                180.0, 190.0, 200.0, 185.0, 195.0, 205.0, 182.0, 192.0, 202.0, 186.0, 196.0,
-                206.0, 184.0, 194.0, 204.0, 188.0,
+                110.0, 118.0, 126.0, 112.0, 120.0, 128.0, 111.0, 119.0, 127.0, 113.0, 121.0,
+                125.0, 114.0, 122.0, 124.0, 116.0,
             ],
         )
         .expect("noisy baseline");
@@ -1480,6 +1520,12 @@ mod tests {
         let mut ranges = vec![65.0; 8];
         ranges.extend(vec![175.0; 8]);
         assert!(NoiseFloor::from_samples(vars, ranges).is_none());
+    }
+
+    #[test]
+    fn noise_floor_rejects_held_finger_baseline() {
+        // A finger held through the whole window is uniform (not bimodal) but high-range.
+        assert!(NoiseFloor::from_samples(vec![900.0; 16], vec![170.0; 16]).is_none());
     }
 
     #[test]
