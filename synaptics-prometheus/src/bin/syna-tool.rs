@@ -527,7 +527,7 @@ impl EnrollState {
                 if prog.accepted {
                     self.accepted_views = prog.views;
                     self.accepted_templates
-                        .push(PreparedView::from_template(probe.clone()));
+                        .push(PreparedView::from_template(probe));
                     eprintln!(
                         "ENROLL: accepted view {}/{} (peak={match_peak})",
                         self.accepted_views, self.target_views
