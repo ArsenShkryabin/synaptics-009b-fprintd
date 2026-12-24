@@ -5,6 +5,9 @@ Documentation=man:fprintd(1)
 [Service]
 Type=dbus
 BusName=net.reactivated.Fprint
+# Optional persistent configuration (SYNA_STREAM=1 to force stream capture for both
+# enroll and verify, SYNA_ENROLL_STREAM / SYNA_VERIFY_STREAM per command, debug flags).
+EnvironmentFile=-/etc/synaptics/fprintd.env
 ExecStart=/usr/local/bin/syna-fprintd
 Restart=always
 RestartSec=1

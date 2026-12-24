@@ -36,6 +36,13 @@ fn certstore_path() -> &'static str {
     }
 }
 
+/// Whether to force stream capture instead of the default polled path. The shared
+/// `SYNA_STREAM` forces stream for both enroll and verify; the per-command variable
+/// (e.g. `SYNA_ENROLL_STREAM`) overrides only that command.
+fn force_stream_requested(command_var: &str) -> bool {
+    std::env::var_os(command_var).is_some() || std::env::var_os("SYNA_STREAM").is_some()
+}
+
 /// A probe with fewer minutiae than this is too sparse to identify a finger reliably.
 /// The 2026-11-13 false accept carried 61 anchors (so at least 61 probe minutiae); junk
 /// frames we have captured sit below 60, so this gate only removes noise, not security.
@@ -861,9 +868,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut state = EnrollState::new(&backend, TARGET_VIEWS);
 
             // Polled identify is the sensor-gated vendor path (same as verify): one frame
-            // per touch, no host-side noise thresholds. `SYNA_ENROLL_STREAM=1` forces the
-            // stream path; an arm failure falls back to it too.
-            let force_stream = std::env::var_os("SYNA_ENROLL_STREAM").is_some();
+            // per touch, no host-side noise thresholds. `SYNA_ENROLL_STREAM=1` (or the shared
+            // `SYNA_STREAM=1`) forces the stream path; an arm failure falls back to it too.
+            let force_stream = force_stream_requested("SYNA_ENROLL_STREAM");
             let mut run_stream = force_stream;
             let mut ready_printed = false;
 
@@ -1095,7 +1102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let backend = QmBackend::new();
             let mut matched_finger = None;
             let mut ready_printed = false;
-            let force_stream = std::env::var_os("SYNA_VERIFY_STREAM").is_some();
+            let force_stream = force_stream_requested("SYNA_VERIFY_STREAM");
             let mut fallback_to_stream = force_stream;
 
             // Primary path: Windows-style Polled 0x51 (EP-0x83 finger wait -> 144x56 frame).

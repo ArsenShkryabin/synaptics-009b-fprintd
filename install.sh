@@ -41,6 +41,9 @@ fi
 mkdir -p windows-driver synaptics-prometheus-qm/data
 install -d -m 700 /etc/synaptics
 install -d -m 700 /var/lib/fprint/synaptics
+if [ ! -f /etc/synaptics/fprintd.env ]; then
+  install -m 600 daemon/fprintd.env /etc/synaptics/fprintd.env
+fi
 
 echo "=== 2. Acquiring Synaptics driver DLL ==="
 if [ ! -f "windows-driver/synaWudfBioUsb.dll" ]; then
@@ -163,4 +166,6 @@ echo "   To enroll your finger, run:"
 echo "     fprintd-enroll"
 echo "   To test verification, run:"
 echo "     fprintd-verify"
+echo "   Optional settings (e.g. SYNA_STREAM=1 to force stream capture):"
+echo "     /etc/synaptics/fprintd.env  (then: systemctl restart fprintd)"
 echo "=========================================================="

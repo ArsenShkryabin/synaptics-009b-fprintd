@@ -119,6 +119,36 @@ Displays minutiae counts, quality ratings, and sub-views stored in your template
 
 ---
 
+## ⚙️ Configuration (capture mode & diagnostics)
+
+The driver has two capture paths for enroll and verify: the polled `0x51` Identify path (default; sensor-gated, no host-side thresholds) and the EP-`0x82` stream path (host-side touch detection with adaptive noise-floor calibration). If one works better on your unit, force it persistently via `/etc/synaptics/fprintd.env`, which systemd loads into `fprintd.service` (and therefore every `syna-tool` it spawns):
+
+```bash
+sudoedit /etc/synaptics/fprintd.env
+# uncomment one of:
+#   SYNA_STREAM=1            # force stream for both enroll and verify
+#   SYNA_ENROLL_STREAM=1     # force stream for enroll only
+#   SYNA_VERIFY_STREAM=1     # force stream for verify only
+sudo systemctl restart fprintd
+```
+
+Setting `SYNA_STREAM=1` switches both commands to stream; leaving it unset uses the default polled path. Per-command variables (`SYNA_ENROLL_STREAM` / `SYNA_VERIFY_STREAM`) take precedence for that command and can also be set ad hoc (`SYNA_VERIFY_STREAM=1 fprintd-verify`).
+
+Diagnostic flags (`SYNA_NOISE_DEBUG=1` for per-frame variance/range, `SYNA_VERIFY_DEBUG=1` for verification contrast, `SYNA_VERIFY_ITERS=<n>` for the stream wait budget) go in the same file.
+
+On installs without `/etc/synaptics/fprintd.env` (e.g. a manual service edit), the equivalent systemd drop-in works:
+
+```bash
+sudo systemctl edit fprintd.service
+```
+```ini
+[Service]
+Environment=SYNA_STREAM=1
+```
+then `sudo systemctl daemon-reload && sudo systemctl restart fprintd`.
+
+---
+
 ## 🔒 PAM & Lock Screen Configuration
 
 - **`sudo`:** Authenticate terminal commands with your fingerprint without typing your password.

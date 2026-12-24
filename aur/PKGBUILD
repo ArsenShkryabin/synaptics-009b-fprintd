@@ -25,6 +25,7 @@ makedepends=(
 )
 provides=('synaptics-009b-fprintd')
 conflicts=('synaptics-009b-fprintd')
+backup=('etc/synaptics/fprintd.env')
 install=synaptics-009b-fprintd.install
 source=(
     "git+https://github.com/ArsenShkryabin/synaptics-009b-fprintd.git"
@@ -73,10 +74,14 @@ package() {
 [Service]
 ExecStart=
 ExecStart=/usr/bin/syna-fprintd
+EnvironmentFile=-/etc/synaptics/fprintd.env
 Restart=always
 RestartSec=1
 DeviceAllow=char-usb_device rw
 EOF
+
+    # Persistent configuration template (SYNA_STREAM, SYNA_ENROLL_STREAM, ...)
+    install -Dm600 "daemon/fprintd.env" "${pkgdir}/etc/synaptics/fprintd.env"
 
     # Udev rules
     install -Dm644 "daemon/70-synaptics-fingerprint.rules" \
