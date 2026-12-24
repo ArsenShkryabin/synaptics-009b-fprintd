@@ -133,7 +133,7 @@ sudoedit /etc/synaptics/fprintd.env
 sudo systemctl restart fprintd
 ```
 
-Setting `SYNA_STREAM=1` switches both commands to stream; leaving it unset uses the default polled path. Per-command variables (`SYNA_ENROLL_STREAM` / `SYNA_VERIFY_STREAM`) take precedence for that command and can also be set ad hoc (`SYNA_VERIFY_STREAM=1 fprintd-verify`).
+Setting `SYNA_STREAM=1` switches both commands to stream; leaving it unset uses the default polled path. Flag values are parsed as booleans (`1`/`true`/`yes`/`on`; anything else, including `0`, is false). Per-command variables (`SYNA_ENROLL_STREAM` / `SYNA_VERIFY_STREAM`) take precedence over `SYNA_STREAM` for that command when set, so e.g. `SYNA_ENROLL_STREAM=0` keeps enrollment on polled while `SYNA_STREAM=1` sends verification to stream. These variables only reach `syna-tool` through the daemon's environment (`/etc/synaptics/fprintd.env`); setting them on `fprintd-verify`/`fprintd-enroll` does not propagate over D-Bus. To test ad hoc, invoke `syna-tool` directly (e.g. `sudo SYNA_VERIFY_STREAM=1 syna-tool verify "$(id -u)" any`).
 
 Diagnostic flags (`SYNA_NOISE_DEBUG=1` for per-frame variance/range, `SYNA_VERIFY_DEBUG=1` for verification contrast, `SYNA_VERIFY_ITERS=<n>` for the stream wait budget) go in the same file.
 

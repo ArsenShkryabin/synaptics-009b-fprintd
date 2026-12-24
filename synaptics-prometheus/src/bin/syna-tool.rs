@@ -36,11 +36,29 @@ fn certstore_path() -> &'static str {
     }
 }
 
-/// Whether to force stream capture instead of the default polled path. The shared
-/// `SYNA_STREAM` forces stream for both enroll and verify; the per-command variable
-/// (e.g. `SYNA_ENROLL_STREAM`) overrides only that command.
+/// Parse an environment flag value: `1`/`true`/`yes`/`on` (case-insensitive) is true;
+/// anything else (e.g. `0`, `false`, empty) is false.
+fn parse_env_flag(value: &std::ffi::OsStr) -> bool {
+    let text = value.to_string_lossy();
+    matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn resolve_force_stream(command: Option<bool>, shared: Option<bool>) -> bool {
+    command.or(shared).unwrap_or(false)
+}
+
+/// Whether to force stream capture instead of the default polled path. A per-command
+/// variable (`SYNA_ENROLL_STREAM` / `SYNA_VERIFY_STREAM`) wins when set, even to a falsey
+/// value (so `=0` restores polled for that command); otherwise the shared `SYNA_STREAM`
+/// applies. Unset everywhere means polled.
 fn force_stream_requested(command_var: &str) -> bool {
-    std::env::var_os(command_var).is_some() || std::env::var_os("SYNA_STREAM").is_some()
+    resolve_force_stream(
+        std::env::var_os(command_var).map(|v| parse_env_flag(&v)),
+        std::env::var_os("SYNA_STREAM").map(|v| parse_env_flag(&v)),
+    )
 }
 
 /// A probe with fewer minutiae than this is too sparse to identify a finger reliably.
@@ -1434,6 +1452,27 @@ mod tests {
         let mut ranges = vec![65.0; 8];
         ranges.extend(vec![175.0; 8]);
         assert!(NoiseFloor::from_samples(vars, ranges).is_none());
+    }
+
+    #[test]
+    fn env_flag_parsing_is_value_based() {
+        use std::ffi::OsStr;
+        assert!(parse_env_flag(OsStr::new("1")));
+        assert!(parse_env_flag(OsStr::new("true")));
+        assert!(parse_env_flag(OsStr::new("YES")));
+        assert!(parse_env_flag(OsStr::new(" on ")));
+        assert!(!parse_env_flag(OsStr::new("0")));
+        assert!(!parse_env_flag(OsStr::new("false")));
+        assert!(!parse_env_flag(OsStr::new("")));
+    }
+
+    #[test]
+    fn command_stream_override_wins_over_shared() {
+        assert!(!resolve_force_stream(None, None));
+        assert!(resolve_force_stream(None, Some(true)));
+        assert!(resolve_force_stream(Some(true), None));
+        assert!(resolve_force_stream(Some(true), Some(false)));
+        assert!(!resolve_force_stream(Some(false), Some(true)));
     }
 
     #[test]
