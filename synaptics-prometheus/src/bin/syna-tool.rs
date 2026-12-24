@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use synaptics_biometric::{ConditionedImage, HostBiometricBackend};
-use synaptics_prometheus::capture::{CaptureOpts, CaptureOutcome, CaptureSession};
+use synaptics_prometheus::capture::{CaptureOpts, CaptureOutcome, CaptureSession, SyncFrameLayout};
 use synaptics_prometheus::capture_prog::ArmOverrides;
-use synaptics_prometheus::capture_prog::capture_spec::CaptureMode;
-use synaptics_prometheus::reconstruct::reconstruct_sync_frame;
+use synaptics_prometheus::capture_prog::capture_spec::{ArmProgram, CaptureMode};
+use synaptics_prometheus::reconstruct::{ReconParams, reconstruct_sync_frame};
 use synaptics_prometheus::session::{BootstrapOptions, DeviceContext, Session};
 use synaptics_prometheus::template_store::TemplateStore;
+use synaptics_prometheus::transport::Transport;
 use synaptics_prometheus_qm::matcher::{MatchDiagnostics, diagnose_prepared_probe};
 use synaptics_prometheus_qm::types::MatchLevel as QmMatchLevel;
 use synaptics_prometheus_qm::{EnrolledTemplate, PreparedProbe, PreparedView, QmBackend, Template};
@@ -71,6 +72,161 @@ fn idle_poll_delay_ms(idle_streak: usize) -> u64 {
     } else {
         180
     }
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive noise floor
+//
+// Idle variance differs by ~10x between 06cb:009b units (one test unit idled around
+// var ~114, another around 1200-1450), so fixed thresholds tuned to a single sensor
+// either never arm or fire constantly. Instead, sample the sensor's own idle frames at
+// startup and derive the thresholds from that baseline (median + k * robust sigma).
+// ---------------------------------------------------------------------------
+
+/// Number of idle frames sampled to estimate the sensor's noise floor.
+const NOISE_CALIBRATION_FRAMES: usize = 16;
+/// Leading frames discarded before sampling (sensor settling after arming).
+const NOISE_CALIBRATION_WARMUP: usize = 4;
+
+/// Legacy fixed thresholds from the pre-calibration code. Used only as a fallback when the
+/// idle noise-floor calibration fails to produce a stable baseline.
+const LEGACY_FINGER_DOWN_VARIANCE: f64 = 1800.0;
+const LEGACY_FINGER_UP_VARIANCE: f64 = 1450.0;
+const LEGACY_FINGER_DOWN_RANGE: f64 = 175.0;
+
+/// Statistics of the sensor's idle output, measured at startup.
+#[derive(Clone, Copy, Debug)]
+struct NoiseFloor {
+    variance_median: f64,
+    variance_sigma: f64,
+    range_median: f64,
+    range_sigma: f64,
+}
+
+impl NoiseFloor {
+    /// Variance above which a frame counts as "finger down" (median + 4 robust sigmas).
+    fn finger_down_variance(&self) -> f64 {
+        self.variance_median + 4.0 * self.variance_sigma
+    }
+
+    /// Variance below which a lifted finger is recognised (median + 2 sigmas; hysteresis).
+    fn finger_up_variance(&self) -> f64 {
+        self.variance_median + 2.0 * self.variance_sigma
+    }
+
+    /// Range (max minus min pixel) above which a verified frame counts as "finger down".
+    fn finger_down_range(&self) -> f64 {
+        self.range_median + 4.0 * self.range_sigma
+    }
+
+    fn from_samples(mut variances: Vec<f64>, mut ranges: Vec<f64>) -> Option<Self> {
+        if variances.len() < NOISE_CALIBRATION_FRAMES / 2 || variances.len() != ranges.len() {
+            return None;
+        }
+        let variance_median = median(&mut variances);
+        let range_median = median(&mut ranges);
+        // A finger (or other disturbance) during calibration makes the sample set bimodal:
+        // the median sits well above the quietest frames. Reject so the caller retries.
+        let variance_min = variances.iter().copied().fold(f64::INFINITY, f64::min);
+        let range_min = ranges.iter().copied().fold(f64::INFINITY, f64::min);
+        if variance_median > variance_min * 1.8 + 20.0 || range_median > range_min * 1.8 + 8.0 {
+            return None;
+        }
+        Some(Self {
+            variance_median,
+            variance_sigma: robust_sigma(&variances, variance_median),
+            range_median,
+            range_sigma: robust_sigma(&ranges, range_median),
+        })
+    }
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let n = values.len();
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) / 2.0
+    }
+}
+
+/// MAD-based sigma estimate, with a floor so a perfectly steady baseline still leaves a
+/// detection margin (5% of the centre value, or 1.0, whichever is larger).
+fn robust_sigma(samples: &[f64], center: f64) -> f64 {
+    let mut deviations: Vec<f64> = samples.iter().map(|v| (v - center).abs()).collect();
+    let mad = median(&mut deviations);
+    (1.4826 * mad).max(center.abs() * 0.05).max(1.0)
+}
+
+/// Sample idle stream frames and estimate the sensor's noise floor. Retries if the sample
+/// set looks contaminated (e.g. a finger resting on the sensor during calibration).
+/// Returns `None` if no stable baseline could be collected; the caller falls back to the
+/// legacy fixed thresholds.
+fn calibrate_noise_floor<T: Transport>(
+    capture: &mut CaptureSession<'_, T>,
+    program: &ArmProgram,
+    layout: SyncFrameLayout,
+    params: ReconParams,
+    sync_frames: u32,
+) -> Option<NoiseFloor> {
+    for round in 0..3 {
+        let mut variances = Vec::with_capacity(NOISE_CALIBRATION_FRAMES);
+        let mut ranges = Vec::with_capacity(NOISE_CALIBRATION_FRAMES);
+        let mut attempts = 0usize;
+        while variances.len() < NOISE_CALIBRATION_FRAMES
+            && attempts < NOISE_CALIBRATION_FRAMES + NOISE_CALIBRATION_WARMUP * 4
+        {
+            attempts += 1;
+            if STOP_REQUESTED.load(Ordering::SeqCst) {
+                return None;
+            }
+            let outcome = match capture.capture(program, CaptureOpts::stream(sync_frames), || {
+                !STOP_REQUESTED.load(Ordering::SeqCst)
+            }) {
+                Ok(o) => o,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+            if let CaptureOutcome::Stream(raw) = outcome {
+                if let Some(img) = reconstruct_sync_frame(&raw.bytes, layout, params) {
+                    if attempts <= NOISE_CALIBRATION_WARMUP {
+                        continue; // settling frames after arming
+                    }
+                    let px = &img.pixels;
+                    let n = px.len() as f64;
+                    let mean = px.iter().map(|&p| p as f64).sum::<f64>() / n;
+                    let var = px
+                        .iter()
+                        .map(|&p| (p as f64 - mean).powi(2))
+                        .sum::<f64>()
+                        / n;
+                    let (lo, hi) = px
+                        .iter()
+                        .fold((255u8, 0u8), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+                    variances.push(var);
+                    ranges.push((hi - lo) as f64);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+
+        match NoiseFloor::from_samples(variances, ranges) {
+            Some(floor) => return Some(floor),
+            None => {
+                eprintln!(
+                    "noise calibration round {round}: unstable sample (keep the sensor clear); retrying"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    None
 }
 
 /// Minimum number of strong views a freshly enrolled template must retain.
@@ -493,14 +649,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let backend = QmBackend::new();
             let mut enroll = backend.new_enrollment();
 
+            // Measure this sensor's idle noise floor before waiting for touches so the
+            // detection thresholds fit this unit (idle variance differs ~10x across
+            // 06cb:009b units). Calibration happens before STATUS:READY, so the UI does
+            // not prompt for a touch yet — keep the sensor clear for ~2 seconds.
+            let noise = calibrate_noise_floor(&mut capture, &program, layout, params, sync_frames);
+            let (finger_down_var, finger_up_var) = match &noise {
+                Some(f) => (f.finger_down_variance(), f.finger_up_variance()),
+                None => (LEGACY_FINGER_DOWN_VARIANCE, LEGACY_FINGER_UP_VARIANCE),
+            };
+            if let Some(f) = &noise {
+                eprintln!(
+                    "ENROLL: noise floor var_med={:.1} sigma={:.1} range_med={:.1} sigma={:.1} -> finger_down={:.1} finger_up={:.1}",
+                    f.variance_median,
+                    f.variance_sigma,
+                    f.range_median,
+                    f.range_sigma,
+                    finger_down_var,
+                    finger_up_var
+                );
+            } else {
+                eprintln!("ENROLL: noise calibration failed; using legacy thresholds");
+            }
+
             println!("STATUS:READY");
             std::io::stdout().flush()?;
 
             let mut accepted_views = 0;
             const TARGET_VIEWS: usize = 16;
             let mut accepted_templates: Vec<PreparedView> = Vec::new();
-            let mut ready_for_touch = false;
             let mut finger_down = false;
+            let noise_debug = std::env::var_os("SYNA_NOISE_DEBUG").is_some();
+            let mut frame_count: u32 = 0;
 
             for _ in 0..1200 {
                 if STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -530,18 +710,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let var = px.iter().map(|&p| (p as f64 - mean).powi(2)).sum::<f64>()
                                 / px.len() as f64;
 
-                            // Empirical thresholds from live telemetry:
-                            // Startup settling: var < 600
-                            // Sensor empty/idle noise: 1200 <= var <= 1450
-                            // Finger touching sensor: var >= 1800
-                            if !ready_for_touch {
-                                if (1100.0..=1450.0).contains(&var) {
-                                    ready_for_touch = true;
-                                }
-                                continue;
+                            frame_count += 1;
+                            if noise_debug {
+                                let (lo, hi) = px
+                                    .iter()
+                                    .fold((255u8, 0u8), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+                                eprintln!(
+                                    "FRAME: n={frame_count} var={var:.1} range={} (down={finger_down_var:.1})",
+                                    hi - lo
+                                );
                             }
 
-                            if var >= 1800.0 && !finger_down {
+                            if var >= finger_down_var && !finger_down {
                                 let cond = synaptics_prometheus::reconstruct::condition_onchip(
                                     px, None, img.width, img.height,
                                 );
@@ -617,7 +797,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         std::io::stdout().flush()?;
                                     }
                                 }
-                            } else if var <= 1450.0 && finger_down {
+                            } else if var <= finger_up_var && finger_down {
                                 finger_down = false;
                                 println!("PROGRESS:enroll-remove-and-retry:0");
                                 std::io::stdout().flush()?;
@@ -804,6 +984,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 const MAX_VERIFY_REINITS: usize = 3;
                 const CONSECUTIVE_ERRORS_BEFORE_REINIT: usize = 5;
                 let mut idle_streak: usize = 0;
+                // Measured once on the first stream session and reused across reinits.
+                let mut range_threshold: Option<f64> = None;
 
                 for reinit in 0..=MAX_VERIFY_REINITS {
                     if STOP_REQUESTED.load(Ordering::SeqCst)
@@ -830,6 +1012,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let layout = cfg.sync_layout(sync_frames);
                     let params =
                         synaptics_prometheus::reconstruct::recon_params(cfg.prog.program).unwrap();
+
+                    if range_threshold.is_none() {
+                        range_threshold = calibrate_noise_floor(
+                            &mut capture,
+                            &program,
+                            layout,
+                            params,
+                            sync_frames,
+                        )
+                        .map(|f| {
+                            eprintln!(
+                                "VERIFY: noise floor var_med={:.1} range_med={:.1} sigma={:.1} -> finger_down_range={:.1}",
+                                f.variance_median,
+                                f.range_median,
+                                f.range_sigma,
+                                f.finger_down_range()
+                            );
+                            f.finger_down_range()
+                        });
+                    }
+                    let range_threshold = range_threshold.unwrap_or(LEGACY_FINGER_DOWN_RANGE);
 
                     if !ready_printed {
                         println!("STATUS:READY");
@@ -889,13 +1092,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     let diff = max as i32 - min as i32;
 
-                                    if diff <= 175 {
+                                    if (diff as f64) <= range_threshold {
                                         idle_streak = idle_streak.saturating_add(1);
                                         if debug_frames {
-                                            eprintln!("FRAME: diff={diff} (below threshold)");
+                                            eprintln!(
+                                                "FRAME: diff={diff} (below threshold {range_threshold:.1})"
+                                            );
                                         }
                                     }
-                                    if diff > 175 {
+                                    if (diff as f64) > range_threshold {
                                         idle_streak = 0;
                                         sleep_idle = false;
                                         let cond =
@@ -988,6 +1193,61 @@ mod tests {
         assert_eq!(idle_poll_delay_ms(4), 60);
         assert_eq!(idle_poll_delay_ms(5), 180);
         assert_eq!(idle_poll_delay_ms(100), 180);
+    }
+
+    #[test]
+    fn median_handles_odd_even_and_unsorted() {
+        assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), 2.5);
+        assert_eq!(median(&mut []), 0.0);
+    }
+
+    #[test]
+    fn noise_floor_adapts_to_quiet_and_noisy_units() {
+        // Quiet unit (measured live: idle var ~114, range ~65).
+        let quiet = NoiseFloor::from_samples(
+            vec![
+                110.0, 114.0, 112.0, 116.0, 113.0, 115.0, 111.0, 114.0, 112.0, 113.0, 115.0,
+                114.0, 110.0, 116.0, 113.0, 114.0,
+            ],
+            vec![
+                65.0, 64.0, 66.0, 65.0, 65.0, 64.0, 66.0, 65.0, 65.0, 64.0, 66.0, 65.0, 65.0,
+                64.0, 66.0, 65.0,
+            ],
+        )
+        .expect("quiet baseline");
+        assert!(quiet.finger_down_variance() > 130.0);
+        assert!(quiet.finger_down_variance() < 200.0);
+        assert!(quiet.finger_up_variance() < quiet.finger_down_variance());
+        assert!(quiet.finger_down_range() > 65.0);
+        assert!(quiet.finger_down_range() < 130.0);
+
+        // Noisy unit (upstream's empirical idle var ~1200-1450, threshold 1800 down / 1450 up).
+        let noisy = NoiseFloor::from_samples(
+            vec![
+                1200.0, 1380.0, 1410.0, 1240.0, 1390.0, 1420.0, 1210.0, 1400.0, 1430.0, 1220.0,
+                1370.0, 1400.0, 1230.0, 1380.0, 1410.0, 1250.0,
+            ],
+            vec![
+                180.0, 190.0, 200.0, 185.0, 195.0, 205.0, 182.0, 192.0, 202.0, 186.0, 196.0,
+                206.0, 184.0, 194.0, 204.0, 188.0,
+            ],
+        )
+        .expect("noisy baseline");
+        assert!(noisy.finger_down_variance() > 1500.0);
+        assert!(noisy.finger_down_variance() < 2300.0);
+        assert!(noisy.finger_up_variance() > 1200.0);
+        assert!(noisy.finger_up_variance() < noisy.finger_down_variance());
+    }
+
+    #[test]
+    fn noise_floor_rejects_finger_during_calibration() {
+        // Half the samples are finger-level: bimodal, must be rejected so the caller retries.
+        let mut vars = vec![114.0; 8];
+        vars.extend(vec![500.0; 8]);
+        let mut ranges = vec![65.0; 8];
+        ranges.extend(vec![175.0; 8]);
+        assert!(NoiseFloor::from_samples(vars, ranges).is_none());
     }
 
     #[test]
