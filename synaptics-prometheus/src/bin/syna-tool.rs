@@ -132,6 +132,10 @@ const NOISE_CALIBRATION_WARMUP: usize = 4;
 /// calibration window is a held finger, which the bimodal check alone cannot see.
 const NOISE_MAX_IDLE_RANGE: f64 = 150.0;
 
+/// Per-boot cache of the measured noise floor (on tmpfs, cleared at reboot so a
+/// replaced sensor is recalibrated). `syna-tool calibrate` refreshes it on demand.
+const NOISE_FLOOR_CACHE_PATH: &str = "/run/synaptics-009b/noise-floor";
+
 /// Legacy fixed thresholds from the pre-calibration code. Used only as a fallback when the
 /// idle noise-floor calibration fails to produce a stable baseline.
 const LEGACY_FINGER_DOWN_VARIANCE: f64 = 1800.0;
@@ -186,6 +190,63 @@ impl NoiseFloor {
             range_sigma: robust_sigma(&ranges, range_median),
         })
     }
+
+    fn to_cache_string(&self) -> String {
+        format!(
+            "{:.6} {:.6} {:.6} {:.6}\n",
+            self.variance_median, self.variance_sigma, self.range_median, self.range_sigma
+        )
+    }
+
+    fn from_cache_str(text: &str) -> Option<Self> {
+        let values: Vec<f64> = text
+            .split_whitespace()
+            .map(|s| s.parse::<f64>().ok())
+            .collect::<Option<_>>()?;
+        if values.len() != 4 {
+            return None;
+        }
+        let floor = Self {
+            variance_median: values[0],
+            variance_sigma: values[1],
+            range_median: values[2],
+            range_sigma: values[3],
+        };
+        (floor.variance_median.is_finite()
+            && floor.variance_median >= 0.0
+            && floor.variance_sigma.is_finite()
+            && floor.variance_sigma > 0.0
+            && floor.range_median.is_finite()
+            && floor.range_median >= 0.0
+            && floor.range_median <= NOISE_MAX_IDLE_RANGE
+            && floor.range_sigma.is_finite()
+            && floor.range_sigma > 0.0)
+            .then_some(floor)
+    }
+}
+
+fn load_noise_floor_cache() -> Option<NoiseFloor> {
+    let text = std::fs::read_to_string(NOISE_FLOOR_CACHE_PATH).ok()?;
+    NoiseFloor::from_cache_str(&text)
+}
+
+fn save_noise_floor_cache(floor: &NoiseFloor) {
+    let path = Path::new(NOISE_FLOOR_CACHE_PATH);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    if std::fs::write(path, floor.to_cache_string()).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -209,11 +270,30 @@ fn robust_sigma(samples: &[f64], center: f64) -> f64 {
     (1.4826 * mad).max(center.abs() * 0.05).max(1.0)
 }
 
-/// Sample idle stream frames and estimate the sensor's noise floor. Retries if the sample
-/// set looks contaminated (e.g. a finger resting on the sensor during calibration).
-/// Returns `None` if no stable baseline could be collected; the caller falls back to the
-/// legacy fixed thresholds.
+/// Return the cached per-boot noise floor when available, otherwise sample the sensor
+/// and cache the result. Used by the enroll and verify stream paths.
 fn calibrate_noise_floor<T: Transport>(
+    capture: &mut CaptureSession<'_, T>,
+    program: &ArmProgram,
+    layout: SyncFrameLayout,
+    params: ReconParams,
+    sync_frames: u32,
+    on_unstable: impl FnMut(),
+) -> Option<NoiseFloor> {
+    if let Some(floor) = load_noise_floor_cache() {
+        eprintln!("CALIBRATE: using cached baseline");
+        return Some(floor);
+    }
+    sample_noise_floor(capture, program, layout, params, sync_frames, on_unstable)
+}
+
+/// Sample idle stream frames and estimate the sensor's noise floor. Retries if the sample
+/// set looks contaminated (e.g. a finger resting on the sensor during calibration), calling
+/// `on_unstable` each time so the caller can prompt the user to clear the sensor.
+/// On success the result is written to the per-boot cache. `syna-tool calibrate` calls this
+/// directly to ignore an existing cache. Returns `None` if no stable baseline could be
+/// collected; the caller falls back to the legacy fixed thresholds.
+fn sample_noise_floor<T: Transport>(
     capture: &mut CaptureSession<'_, T>,
     program: &ArmProgram,
     layout: SyncFrameLayout,
@@ -277,7 +357,10 @@ fn calibrate_noise_floor<T: Transport>(
         }
 
         match NoiseFloor::from_samples(variances, ranges) {
-            Some(floor) => return Some(floor),
+            Some(floor) => {
+                save_noise_floor_cache(&floor);
+                return Some(floor);
+            }
             None => {
                 eprintln!(
                     "CALIBRATE: round {round} unstable sample (keep the sensor clear); retrying"
@@ -730,7 +813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: syna-tool <pair|enroll|verify|list|delete|inspect> ...");
+        eprintln!("Usage: syna-tool <pair|calibrate|enroll|verify|list|delete|inspect> ...");
         std::process::exit(1);
     }
 
@@ -775,6 +858,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600));
             }
             println!("PAIRED:{}", out_path);
+        }
+        "calibrate" => {
+            let certstore = certstore_path();
+            let sync_frames = 3;
+            let spec = CaptureMode::Stream.spec_with(&ArmOverrides {
+                sync_frames: Some(sync_frames),
+                ..Default::default()
+            });
+
+            let mut rig = SensorRig::open(certstore)?;
+            let layout = rig.ctx.cfg.sync_layout(sync_frames);
+            let params =
+                synaptics_prometheus::reconstruct::recon_params(rig.ctx.cfg.prog.program).unwrap();
+            let mut capture = rig.capture();
+            let (program, _) = capture.resolve(&spec).unwrap();
+
+            // Always sample fresh: ignores any cached baseline and rewrites it on success.
+            let noise =
+                sample_noise_floor(&mut capture, &program, layout, params, sync_frames, || {});
+            let _ = capture.finish();
+
+            let Some(f) = noise else {
+                eprintln!("CALIBRATE: failed (keep the sensor clear and retry)");
+                std::process::exit(1);
+            };
+            eprintln!(
+                "CALIBRATE: noise floor var_med={:.1} sigma={:.1} range_med={:.1} sigma={:.1} -> finger_down_var={:.1} finger_up_var={:.1} finger_down_range={:.1}",
+                f.variance_median,
+                f.variance_sigma,
+                f.range_median,
+                f.range_sigma,
+                f.finger_down_variance(),
+                f.finger_up_variance(),
+                f.finger_down_range(),
+            );
+            eprintln!("CALIBRATE: wrote {}", NOISE_FLOOR_CACHE_PATH);
         }
         "list" => {
             if args.len() < 3 {
@@ -1261,6 +1380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut idle_streak: usize = 0;
                 // Measured once on the first stream session and reused across reinits.
                 let mut range_threshold: Option<f64> = None;
+                let mut calibration_attempted = false;
 
                 for reinit in 0..=MAX_VERIFY_REINITS {
                     if STOP_REQUESTED.load(Ordering::SeqCst)
@@ -1278,7 +1398,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let mut capture = rig.capture();
                     let (program, _) = capture.resolve(&spec).unwrap();
 
-                    if range_threshold.is_none() {
+                    if !calibration_attempted {
+                        calibration_attempted = true;
                         if ready_printed {
                             // The polled path already prompted for a touch: ask the user to
                             // clear the sensor before sampling the idle noise floor.
@@ -1526,6 +1647,27 @@ mod tests {
     fn noise_floor_rejects_held_finger_baseline() {
         // A finger held through the whole window is uniform (not bimodal) but high-range.
         assert!(NoiseFloor::from_samples(vec![900.0; 16], vec![170.0; 16]).is_none());
+    }
+
+    #[test]
+    fn noise_floor_cache_roundtrips_and_validates() {
+        let floor = NoiseFloor {
+            variance_median: 5.5,
+            variance_sigma: 1.0,
+            range_median: 67.5,
+            range_sigma: 3.25,
+        };
+        let parsed = NoiseFloor::from_cache_str(&floor.to_cache_string()).expect("roundtrip");
+        assert_eq!(parsed.variance_median, floor.variance_median);
+        assert_eq!(parsed.variance_sigma, floor.variance_sigma);
+        assert_eq!(parsed.range_median, floor.range_median);
+        assert_eq!(parsed.range_sigma, floor.range_sigma);
+
+        assert!(NoiseFloor::from_cache_str("1 2 3").is_none());
+        assert!(NoiseFloor::from_cache_str("1 2 3 4 5").is_none());
+        assert!(NoiseFloor::from_cache_str("1 0 60 3").is_none());
+        assert!(NoiseFloor::from_cache_str("1 2 170 3").is_none());
+        assert!(NoiseFloor::from_cache_str("1 2 nan 3").is_none());
     }
 
     #[test]

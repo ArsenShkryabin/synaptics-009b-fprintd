@@ -118,6 +118,12 @@ syna-tool inspect $(id -u)
 ```
 Displays minutiae counts, quality ratings, and sub-views stored in your template files without opening the sensor.
 
+#### 5. Recalibrate the stream-mode touch baseline:
+```bash
+sudo syna-tool calibrate
+```
+Samples idle frames and rewrites `/run/synaptics-009b/noise-floor`; the cache is used only by the stream capture path (the default polled path does not need it).
+
 ---
 
 ## ⚙️ Configuration (capture mode & diagnostics)
@@ -135,7 +141,7 @@ sudo systemctl restart fprintd
 
 Setting `SYNA_STREAM=1` switches both commands to stream; leaving it unset uses the default polled path. Flag values are parsed as booleans (`1`/`true`/`yes`/`on`; anything else, including `0`, is false). Per-command variables (`SYNA_ENROLL_STREAM` / `SYNA_VERIFY_STREAM`) take precedence over `SYNA_STREAM` for that command when set, so e.g. `SYNA_ENROLL_STREAM=0` keeps enrollment on polled while `SYNA_STREAM=1` sends verification to stream. These variables only reach `syna-tool` through the daemon's environment (`/etc/synaptics/fprintd.env`); setting them on `fprintd-verify`/`fprintd-enroll` does not propagate over D-Bus. To test ad hoc, invoke `syna-tool` directly (e.g. `sudo SYNA_VERIFY_STREAM=1 syna-tool verify "$(id -u)" any`).
 
-Diagnostic flags (`SYNA_NOISE_DEBUG=1` for per-frame variance/range, `SYNA_VERIFY_DEBUG=1` for verification contrast, `SYNA_VERIFY_ITERS=<n>` for the stream wait budget) go in the same file.
+Diagnostic flags (`SYNA_NOISE_DEBUG=1` for per-frame variance/range, `SYNA_VERIFY_DEBUG=1` for verification contrast, `SYNA_VERIFY_ITERS=<n>` for the stream wait budget) go in the same file. The stream path's calibrated touch baseline is cached per boot in `/run/synaptics-009b/noise-floor` so later `syna-tool verify`/`enroll` calls skip the multi-second sampling; run `sudo syna-tool calibrate` to force a fresh measurement and rewrite the cache.
 
 On installs without `/etc/synaptics/fprintd.env` (e.g. a manual service edit), the equivalent systemd drop-in works:
 
