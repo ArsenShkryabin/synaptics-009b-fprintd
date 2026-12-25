@@ -617,12 +617,14 @@ impl EnrollState {
             height as i32,
         );
         if !same_finger {
+            // Do not block legitimately shifted views: the consensus check cannot
+            // reliably align every new angle, and standard clients expect each
+            // decent touch to move enrollment forward. Keep the probe as a new view;
+            // the accumulator's own quality/redundancy checks still apply.
             eprintln!(
-                "ENROLL: rejecting mismatched finger (minutiae={}, max_peak={match_peak})",
+                "ENROLL: warning: probe differs from accepted views (minutiae={}, max_peak={match_peak}); keeping as a new view",
                 probe.minutiae.len()
             );
-            emit_progress("enroll-retry-scan:0");
-            return ProbeDisposition::Fed { complete: false };
         }
 
         match self
@@ -640,9 +642,9 @@ impl EnrollState {
                     );
                     let pct = ((self.accepted_views * 100) / self.target_views).min(100);
                     emit_progress(&format!("enroll-stage-passed:{pct}"));
-                } else if prog.redundant {
-                    emit_progress("enroll-duplicate:0");
                 } else {
+                    // `enroll-duplicate` means "finger already enrolled" to clients like
+                    // GNOME Settings; a redundant view is just a retry, not a duplicate print.
                     emit_progress("enroll-retry-scan:0");
                 }
                 ProbeDisposition::Fed {
@@ -1074,9 +1076,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ) {
                                 ProbeDisposition::Fed { complete: true } => break,
                                 ProbeDisposition::Fed { complete: false } => {
-                                    // The next view needs a fresh touch: prompt like the stream
-                                    // path's lift-off event does.
-                                    emit_progress("enroll-remove-and-retry:0");
+                                    // handle_raw_probe already emitted a stage/retry status;
+                                    // complete=false alone needs no extra prompt here.
                                 }
                                 ProbeDisposition::Skipped => {
                                     emit_progress("enroll-retry-scan:0");

@@ -479,6 +479,9 @@ class MainWindow(QWidget):
         self.desc_label.setStyleSheet("font-size: 13px; color: #7aa2f7; font-weight: bold;")
         self.fingerprint_widget.set_stage(self.current_stage)
         self.update_dots()
+        # Polled enrollment has no lift-off signal, so advance to the next stage hint
+        # shortly after a stage passes.
+        QTimer.singleShot(800, lambda: None if self.is_enrolled else self.update_prompt())
 
     def on_lift_finger(self):
         self.update_prompt()
