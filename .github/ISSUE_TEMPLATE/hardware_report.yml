@@ -1,0 +1,46 @@
+name: Hardware report
+description: Report a working or failing laptop with the Synaptics 06cb:009b sensor
+labels: ["hardware"]
+body:
+  - type: input
+    id: laptop
+    attributes:
+      label: Laptop model / board ID
+      placeholder: MSI Modern 15 A11M (MS-1552)
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distro and kernel
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Device firmware version
+      placeholder: from the status page, if shown
+  - type: textarea
+    id: lsusb
+    attributes:
+      label: lsusb output for 06cb:009b
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Result
+      options:
+        - Enrollment works, verification works
+        - Enrollment works, verification unreliable
+        - Enrollment fails
+        - Sensor not detected / permission error
+        - Other (describe below)
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Which capture mode worked?
+      description: Default polled 0x51, stream (SYNA_STREAM=1), calibration output, etc. No raw biometric data.

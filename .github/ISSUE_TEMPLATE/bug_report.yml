@@ -1,0 +1,60 @@
+name: Bug report
+description: Report a problem with the driver, daemon, GUI, or packaging
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** attach captured fingerprint templates, raw frames, `certstore.bin`, or logs containing biometric data.
+        Security issues should be reported privately via Security → Advisories.
+  - type: input
+    id: laptop
+    attributes:
+      label: Laptop model
+      placeholder: MSI Prestige 15 A10SC (MS-16S3)
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distro, kernel, and desktop
+      placeholder: Arch Linux, 6.12, Hyprland
+    validations:
+      required: true
+  - type: textarea
+    id: lsusb
+    attributes:
+      label: lsusb output for the sensor
+      render: text
+      placeholder: Bus 003 Device 002: ID 06cb:009b Synaptics, Inc. ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: What command/action triggers the problem?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and logs
+      description: Relevant `journalctl -u fprintd` lines with biometric data removed.
+      render: text
+  - type: input
+    id: mode
+    attributes:
+      label: Capture mode
+      placeholder: polled (default), stream (SYNA_STREAM=1), or unknown
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I have removed all biometric data and secrets from logs and attachments.
+          required: true
