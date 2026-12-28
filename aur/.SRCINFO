@@ -1,6 +1,6 @@
 pkgbase = synaptics-009b-fprintd-git
 	pkgdesc = Linux driver & drop-in fprintd D-Bus service for Synaptics 06cb:009b (MSI SecurePad)
-	pkgver = 0.2.0
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/ArsenShkryabin/synaptics-009b-fprintd
 	install = synaptics-009b-fprintd.install

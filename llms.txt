@@ -14,13 +14,17 @@
   - MSI PS63 Modern (8RC, 8RD, 8M)
   - MSI Modern 14 / Modern 15
   - MSI Prestige 14 / Prestige 15
+  - MSI Prestige 15 A10SC (`MS-16S3`)
   - MSI Creator 15
   - MSI GS66 Stealth
   - Any laptop equipped with the Synaptics `06cb:009b` USB sensor.
+- **Capture paths:** Polled `0x51` Identify (default, sensor-gated) with EP `0x82` stream fallback (adaptive noise-floor calibration, cached per boot in `/run/synaptics-009b/noise-floor`).
 
 ## Key Files
 - [README.md](README.md): Comprehensive documentation, hardware compatibility matrix, installation guides, and troubleshooting FAQ.
 - [install.sh](install.sh): Autonomous installer that downloads driver CAB from Microsoft Update Catalog, extracts neural weights, compiles Rust binaries, and installs systemd/udev/PAM configs.
+- [CONTRIBUTING.md](CONTRIBUTING.md) / [CHANGELOG.md](CHANGELOG.md): contribution rules (including biometric-data privacy) and release history.
+- `/etc/synaptics/fprintd.env`: persistent runtime configuration (`SYNA_STREAM`, `SYNA_ENROLL_STREAM`, `SYNA_VERIFY_STREAM`, debug flags); loaded by the fprintd service.
 - [aur/](aur/): Official Arch Linux packaging files (`PKGBUILD`, `.SRCINFO`, `synaptics-009b-fprintd.install`) providing a systemd drop-in override for `fprintd.service`.
 - [synaptics-prometheus/](synaptics-prometheus/): Core driver crate handling USB transport (`nusb`), TLS session establishment, stream arming, and frame reconstruction.
 - [synaptics-prometheus-qm/](synaptics-prometheus-qm/): Reverse-engineered host-side QuantumMatcher engine executing minutiae extraction and template matching.

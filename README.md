@@ -1,7 +1,7 @@
 # synaptics-009b-fprintd
 
 [![CI](https://github.com/ArsenShkryabin/synaptics-009b-fprintd/actions/workflows/ci.yml/badge.svg)](https://github.com/ArsenShkryabin/synaptics-009b-fprintd/actions/workflows/ci.yml)
-[![Release: v0.2.0](https://img.shields.io/badge/release-v0.2.0-blue.svg)](https://github.com/ArsenShkryabin/synaptics-009b-fprintd/releases/tag/v0.2.0)
+[![Release: v0.3.0](https://img.shields.io/badge/release-v0.3.0-blue.svg)](https://github.com/ArsenShkryabin/synaptics-009b-fprintd/releases/tag/v0.3.0)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![Arch Linux AUR](https://img.shields.io/badge/AUR-synaptics--009b--fprintd--git-1793d1.svg)](aur/PKGBUILD)
@@ -214,6 +214,15 @@ The repository is structured into focused modules:
 
 ---
 
+## 🤝 Contributors
+
+- **Arsen Shkryabin** — author and maintainer.
+- **Cory Omand** ([@comand](https://github.com/comand)) — adaptive noise-floor calibration, polled-first enrollment, environment configuration, udev `uaccess` fix, and GUI enrollment prompt improvements; validated on MSI Prestige 15 A10SC (`MS-16S3`).
+
+Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+
+---
+
 ## 📜 License
 
-GPL-3.0-or-later. Derived from reverse-engineering research by the open-source community (`heeen/rustics`). No proprietary binaries or captured biometric templates are stored in this repository.
+GPL-3.0-or-later (see [LICENSE](LICENSE)). Derived from reverse-engineering research by the open-source community (`heeen/rustics`). No proprietary binaries or captured biometric templates are stored in this repository.
