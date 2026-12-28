@@ -41,7 +41,7 @@ more than volume of changes.
 - Changes that weaken verification or enrollment guards need measurements and a
   clear threat-analysis rationale; they are reviewed conservatively.
 - Report security problems privately through GitHub's **Report a vulnerability**
-  (Security → Advisories) rather than a public issue.
+  (Security → Advisories) rather than a public issue; see [`SECURITY.md`](SECURITY.md).
 
 ## What a good bug report contains
 

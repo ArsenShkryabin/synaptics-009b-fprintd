@@ -35,3 +35,6 @@ jobs:
 
       - name: Cargo Build Release
         run: cargo build --release --bin syna-tool
+
+      - name: Cargo Test
+        run: cargo test --workspace --locked
