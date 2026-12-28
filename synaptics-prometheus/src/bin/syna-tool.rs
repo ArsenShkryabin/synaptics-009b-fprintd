@@ -617,14 +617,17 @@ impl EnrollState {
             height as i32,
         );
         if !same_finger {
-            // Do not block legitimately shifted views: the consensus check cannot
-            // reliably align every new angle, and standard clients expect each
-            // decent touch to move enrollment forward. Keep the probe as a new view;
-            // the accumulator's own quality/redundancy checks still apply.
+            // Keep the gallery guard: without it a second finger (or a badly smeared
+            // touch) can be enrolled into the same template and weaken verification.
+            // Legitimately shifted views should still pass the geometric consensus;
+            // if a unit rejects too many, tune ENROLL_MIN_UNGATED_PEAK instead of
+            // dropping the guard.
             eprintln!(
-                "ENROLL: warning: probe differs from accepted views (minutiae={}, max_peak={match_peak}); keeping as a new view",
+                "ENROLL: rejecting mismatched finger (minutiae={}, max_peak={match_peak})",
                 probe.minutiae.len()
             );
+            emit_progress("enroll-retry-scan:0");
+            return ProbeDisposition::Fed { complete: false };
         }
 
         match self
