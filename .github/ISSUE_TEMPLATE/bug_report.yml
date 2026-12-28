@@ -26,7 +26,7 @@ body:
     attributes:
       label: lsusb output for the sensor
       render: text
-      placeholder: Bus 003 Device 002: ID 06cb:009b Synaptics, Inc. ...
+      placeholder: "Bus 003 Device 002: ID 06cb:009b Synaptics, Inc. ..."
     validations:
       required: true
   - type: textarea
